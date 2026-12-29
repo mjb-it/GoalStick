@@ -17,7 +17,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -25,6 +27,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * RFCOMM client for the GoalStick Pi.
@@ -44,7 +47,18 @@ class BluetoothManager(private val context: Context) {
         private const val FALLBACK_RFCOMM_CHANNEL = 1
 
         private const val REQUEST_TIMEOUT_MS = 15_000L
+
+        /**
+         * The Pi answers a WiFi change only after it has tried to join the
+         * network (up to about a minute), and after a failure it first goes
+         * back to the previous network.
+         */
+        private const val WIFI_REQUEST_TIMEOUT_MS = 150_000L
         private const val MAX_RESPONSE_BYTES = 16 * 1024
+
+        private const val UNREACHABLE_MESSAGE =
+            "Couldn't reach GoalStick. Make sure it is powered on and nearby, then tap Reconnect or Scan. " +
+                "If it is blinking magenta it has no WiFi yet: hold its button for 3 seconds until it blinks blue."
 
         private const val PREFS = "goalstick"
         private const val PREF_LAST_DEVICE = "last_device_address"
@@ -66,6 +80,10 @@ class BluetoothManager(private val context: Context) {
     private val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
     private var bluetoothSocket: BluetoothSocket? = null
+
+    /** The stick this session is with; requests reopen the socket to it as needed. */
+    @Volatile
+    private var currentDevice: BluetoothDevice? = null
     private var outputStream: OutputStream? = null
     private var inputStream: InputStream? = null
     private val ioMutex = Mutex()
@@ -220,12 +238,12 @@ class BluetoothManager(private val context: Context) {
 
         val socket = openSocket(device)
         if (socket == null) {
-            // The background server is always listening; the button is only
-            // for WiFi setup. Do not send people into pairing mode (or Android
-            // settings) for a plain connection failure.
-            _connectionState.value = ConnectionState.Error(
-                "Couldn't reach GoalStick. Make sure it is powered on and nearby, then tap Reconnect or Scan."
-            )
+            // A stick that has WiFi is always listening; one that does not
+            // (magenta blink) listens only in pairing mode. Never send
+            // people to Android's Bluetooth settings: a bond made there is
+            // what breaks later connections.
+            currentDevice = null
+            _connectionState.value = ConnectionState.Error(UNREACHABLE_MESSAGE)
             return@withContext false
         }
 
@@ -233,6 +251,7 @@ class BluetoothManager(private val context: Context) {
         outputStream = socket.outputStream
         inputStream = socket.inputStream
         pending.reset()
+        currentDevice = device
         prefs.edit().putString(PREF_LAST_DEVICE, device.address).apply()
         _connectionState.value = ConnectionState.Connected
         true
@@ -274,11 +293,13 @@ class BluetoothManager(private val context: Context) {
     }
 
     fun disconnect() {
+        currentDevice = null
         closeSocket()
         _connectionState.value = ConnectionState.Disconnected
     }
 
     private fun connectionLost(reason: String) {
+        currentDevice = null
         closeSocket()
         _connectionState.value = ConnectionState.Error(reason)
     }
@@ -287,40 +308,95 @@ class BluetoothManager(private val context: Context) {
     // Request / response
     // ------------------------------------------------------------------
 
-    private suspend fun request(json: JSONObject): CommandResult = withContext(Dispatchers.IO) {
+    /**
+     * Send one request and wait for its answer.
+     *
+     * A link that the stick has closed in the meantime is reopened and the
+     * request sent again (see [exchangeWithReconnect]); to the user the
+     * connection simply stays up. [resendAfterSent] is false for requests
+     * that must not reach the stick twice.
+     */
+    private suspend fun request(
+        json: JSONObject,
+        timeoutMs: Long = REQUEST_TIMEOUT_MS,
+        resendAfterSent: Boolean = true
+    ): CommandResult = withContext(Dispatchers.IO) {
         ioMutex.withLock {
-            val out = outputStream
-            val input = inputStream
-            if (out == null || input == null) {
+            if (currentDevice == null) {
                 return@withLock CommandResult(false, "Not connected")
             }
 
-            try {
-                out.write((json.toString() + "\n").toByteArray(Charsets.UTF_8))
-                out.flush()
-            } catch (e: IOException) {
-                connectionLost("Connection lost")
-                return@withLock CommandResult(false, "Connection lost")
-            }
-
-            val response = withTimeoutOrNull(REQUEST_TIMEOUT_MS) { readResponse(input) }
-            when {
-                response == null -> {
-                    // The blocking read only returns when the socket closes.
+            val outcome = exchangeWithReconnect(
+                resendAfterSent = resendAfterSent,
+                attempt = { exchangeOnce(json, timeoutMs) },
+                reconnect = { reopen() }
+            )
+            when (outcome) {
+                is Attempt.Answered -> {
+                    val status = outcome.value.optString("status")
+                    val message = outcome.value.optString("message").takeIf { it.isNotBlank() }
+                    CommandResult(status == "ok", message, outcome.value)
+                }
+                is Attempt.TimedOut -> {
                     connectionLost("GoalStick did not respond")
                     CommandResult(false, "GoalStick did not respond")
                 }
-                response.json == null -> {
-                    connectionLost(response.message ?: "Connection lost")
-                    CommandResult(false, response.message ?: "Connection lost")
-                }
-                else -> {
-                    val status = response.json.optString("status")
-                    val message = response.json.optString("message").takeIf { it.isNotBlank() }
-                    CommandResult(status == "ok", message, response.json)
+                is Attempt.LinkLost -> {
+                    connectionLost(UNREACHABLE_MESSAGE)
+                    CommandResult(false, UNREACHABLE_MESSAGE)
                 }
             }
         }
+    }
+
+    /** One write and one read on the current socket. */
+    private suspend fun exchangeOnce(json: JSONObject, timeoutMs: Long): Attempt<JSONObject> {
+        val out = outputStream
+        val input = inputStream
+        if (out == null || input == null) return Attempt.LinkLost(sent = false)
+
+        try {
+            out.write((json.toString() + "\n").toByteArray(Charsets.UTF_8))
+            out.flush()
+        } catch (e: IOException) {
+            return Attempt.LinkLost(sent = false)
+        }
+
+        // A blocking socket read cannot be cancelled, so a coroutine
+        // timeout around it never fires. Closing the socket is what
+        // makes the read return.
+        val timedOut = AtomicBoolean(false)
+        val response = coroutineScope {
+            val deadline = launch {
+                delay(timeoutMs)
+                timedOut.set(true)
+                try { bluetoothSocket?.close() } catch (e: IOException) { /* ignore */ }
+            }
+            try {
+                readResponse(input)
+            } finally {
+                deadline.cancel()
+            }
+        }
+        val answer = response.json
+        return when {
+            answer != null -> Attempt.Answered(answer)
+            timedOut.get() -> Attempt.TimedOut
+            else -> Attempt.LinkLost(sent = true)
+        }
+    }
+
+    /** Open a fresh socket to the stick we were connected to. */
+    private fun reopen(): Boolean {
+        val device = currentDevice ?: return false
+        if (!hasConnectPermission()) return false
+        Log.i(TAG, "GoalStick closed the link - reconnecting")
+        closeSocket()
+        val socket = openSocket(device) ?: return false
+        bluetoothSocket = socket
+        outputStream = socket.outputStream
+        inputStream = socket.inputStream
+        return true
     }
 
     /**
@@ -395,16 +471,29 @@ class BluetoothManager(private val context: Context) {
         teamAbbr: String,
         celebrationDelaySeconds: Int = 0
     ): CommandResult {
+        val sendsWifi = !wifiSsid.isNullOrBlank() && !wifiPassword.isNullOrEmpty()
         val json = JSONObject().apply {
             put("type", "config")
             put("team_abbr", teamAbbr)
             put("celebration_delay_seconds", celebrationDelaySeconds)
-            if (!wifiSsid.isNullOrBlank() && !wifiPassword.isNullOrEmpty()) {
+            if (sendsWifi) {
                 put("wifi_ssid", wifiSsid)
                 put("wifi_password", wifiPassword)
             }
         }
-        return request(json)
+        // A WiFi change that may already have arrived is not sent twice:
+        // the stick could be half-way through joining the network. So make
+        // sure the link is live first, with a request that can be repeated
+        // (the stick drops us when it switches into pairing mode).
+        if (sendsWifi) {
+            val probe = ping()
+            if (!probe.ok) return probe
+        }
+        return request(
+            json,
+            timeoutMs = if (sendsWifi) WIFI_REQUEST_TIMEOUT_MS else REQUEST_TIMEOUT_MS,
+            resendAfterSent = !sendsWifi
+        )
     }
 
     suspend fun sendTestGoal(): CommandResult = request(JSONObject().put("type", "test_goal"))
