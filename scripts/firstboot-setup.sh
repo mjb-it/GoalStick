@@ -62,16 +62,10 @@ if ! grep -q "enable_uart=1" /boot/firmware/config.txt; then
     echo "enable_uart=1" >> /boot/firmware/config.txt
 fi
 
-# Enable Bluetooth compatibility mode for SPP
-echo "Configuring Bluetooth..."
-if ! grep -q "ExecStart.*-C" /lib/systemd/system/bluetooth.service; then
-    sed -i 's|ExecStart=/usr/libexec/bluetooth/bluetoothd|ExecStart=/usr/libexec/bluetooth/bluetoothd -C|' /lib/systemd/system/bluetooth.service
-fi
-
-# Add SP profile
-if ! grep -q "ExecStartPost.*sdptool" /lib/systemd/system/bluetooth.service; then
-    sed -i '/ExecStart=/a ExecStartPost=/usr/bin/sdptool add SP' /lib/systemd/system/bluetooth.service
-fi
+# Bluetooth compatibility mode (needed for SPP) is set up by `make deploy`
+# below, as a systemd drop-in. The packaged bluetooth.service is not edited:
+# package upgrades replace it. The GoalStick service registers the serial
+# port (SP) record itself each time it starts listening.
 
 # Disable audio plugins in BlueZ to prevent Android from treating device as headset
 echo "Disabling Bluetooth audio plugins..."
@@ -124,6 +118,29 @@ echo "Removing NetworkManager WiFi connections..."
 rm -f /etc/NetworkManager/system-connections/*.nmconnection 2>/dev/null || true
 rm -rf /etc/NetworkManager/system-connections/* 2>/dev/null || true
 
+# Raspberry Pi Imager on current Raspberry Pi OS hands the WiFi settings to
+# cloud-init, which keeps them in three more places: its seed file on the
+# boot partition, the netplan file it generates, and the NetworkManager
+# profile netplan renders from that.
+echo "Removing cloud-init / netplan WiFi settings..."
+if [ -d /etc/cloud ]; then
+    # Stop cloud-init from writing network settings again on a later boot
+    mkdir -p /etc/cloud/cloud.cfg.d
+    printf 'network: {config: disabled}\n' > /etc/cloud/cloud.cfg.d/99-goalstick-disable-network.cfg
+fi
+rm -f /boot/firmware/network-config /boot/network-config 2>/dev/null || true
+if [ -d /etc/netplan ]; then
+    for f in /etc/netplan/*.yaml; do
+        [ -e "$f" ] || continue
+        if grep -qiE 'wifis:|access-points:|password:' "$f"; then
+            echo "  removing $f"
+            rm -f "$f"
+        fi
+    done
+fi
+rm -f /run/NetworkManager/system-connections/netplan-*.nmconnection 2>/dev/null || true
+rm -f /var/lib/NetworkManager/*.lease 2>/dev/null || true
+
 # Clear dhcpcd lease files
 echo "Clearing DHCP leases..."
 rm -f /var/lib/dhcpcd/*.lease 2>/dev/null || true
@@ -132,6 +149,9 @@ rm -f /var/lib/dhcpcd/*.lease 2>/dev/null || true
 echo "Removing WiFi config from boot partition..."
 rm -f /boot/wpa_supplicant.conf 2>/dev/null || true
 rm -f /boot/firmware/wpa_supplicant.conf 2>/dev/null || true
+
+# The setup log can contain network details from the steps above
+rm -f /var/log/cloud-init-output.log 2>/dev/null || true
 
 # Clear command history that might contain passwords
 echo "Clearing command history..."

@@ -199,38 +199,42 @@ deploy:
 	fi
 	@# Enable BlueZ compatibility mode for SDP (required for RFCOMM on modern BlueZ)
 	@echo "Configuring Bluetooth for RFCOMM/SDP support..."
-	@if ! grep -q '\-\-compat' /lib/systemd/system/bluetooth.service; then \
-		sudo sed -i 's|ExecStart=/usr/libexec/bluetooth/bluetoothd|ExecStart=/usr/libexec/bluetooth/bluetoothd --compat|' /lib/systemd/system/bluetooth.service; \
-		sudo systemctl daemon-reload; \
-		sudo systemctl restart bluetooth; \
-		echo "BlueZ --compat mode enabled"; \
-	else \
-		echo "BlueZ --compat mode already enabled"; \
-	fi
+	@# As a drop-in, not an edit of the packaged unit: a bluez upgrade replaces
+	@# /lib/systemd/system/bluetooth.service and would silently drop the flag.
+	@BTD=$$(sed -n 's/^ExecStart=\([^ ]*\).*/\1/p' /lib/systemd/system/bluetooth.service 2>/dev/null | head -n 1); \
+	[ -n "$$BTD" ] || BTD=/usr/libexec/bluetooth/bluetoothd; \
+	sudo mkdir -p /etc/systemd/system/bluetooth.service.d; \
+	printf '[Service]\nExecStart=\nExecStart=%s --compat\n' "$$BTD" | sudo tee /etc/systemd/system/bluetooth.service.d/goalstick-compat.conf > /dev/null; \
+	echo "BlueZ --compat drop-in installed for $$BTD"
+	sudo systemctl daemon-reload
 	@# Classic (BR/EDR) only: with LE enabled the kernel follows the app's
 	@# non-bonding Just Works pairing with a BR/EDR SMP request and Android
 	@# drops the link. The service also runs `btmgmt le off` at every start.
 	@# No audio plugins so Android does not treat GoalStick as a headset.
+	@# DiscoverableTimeout 0: BlueZ otherwise stops being discoverable after 3
+	@# minutes (the service sets the same at runtime).
 	@echo "Configuring BlueZ (classic only, no audio plugins)..."
 	sudo mkdir -p /etc/bluetooth
-	@printf '[General]\nControllerMode = bredr\nDisablePlugins = a2dp,avrcp\n' | sudo tee /etc/bluetooth/main.conf > /dev/null
+	@printf '[General]\nControllerMode = bredr\nDisablePlugins = a2dp,avrcp\nDiscoverableTimeout = 0\n' | sudo tee /etc/bluetooth/main.conf > /dev/null
 	sudo systemctl restart bluetooth
 	@echo "BlueZ configured"
 	@# Create deploy directory
 	sudo mkdir -p $(DEPLOY_DIR)
 	@# Copy Python source (excluding __pycache__, .pyc, etc.)
-	sudo rsync -av --delete \
+	@# --chown: the service runs this code as root, so it must not stay owned
+	@# (and writable) by whoever ran the deploy.
+	sudo rsync -av --delete --chown=root:root \
 		--exclude='__pycache__' \
 		--exclude='*.pyc' \
 		--exclude='*.egg-info' \
 		--exclude='.pytest_cache' \
 		$(PYTHON_DIR)/ $(DEPLOY_DIR)/PythonSrc/
 	@# Copy team colors data
-	@if [ -d "data" ]; then sudo rsync -av data/ $(DEPLOY_DIR)/data/; fi
+	@if [ -d "data" ]; then sudo rsync -av --chown=root:root data/ $(DEPLOY_DIR)/data/; fi
 	@# Copy ESP32 source for OTA updates
-	sudo rsync -av ESP32/ $(DEPLOY_DIR)/ESP32/
+	sudo rsync -av --chown=root:root ESP32/ $(DEPLOY_DIR)/ESP32/
 	@# Copy .git for auto-updates
-	sudo rsync -av .git/ $(DEPLOY_DIR)/.git/
+	sudo rsync -av --chown=root:root .git/ $(DEPLOY_DIR)/.git/
 	@# Mark directory as safe for git (needed for auto-updates when running as root)
 	sudo git config --global --add safe.directory $(DEPLOY_DIR)
 	@# Create virtual environment if needed
@@ -243,6 +247,11 @@ deploy:
 	@# Create config and log directories
 	sudo mkdir -p /etc/goalstick
 	sudo mkdir -p /var/log/goalstick
+	@# Hardware watchdog: the SoC resets the Pi if systemd itself stops
+	@# responding (kernel hang, total memory exhaustion). 15s is the most the
+	@# Pi's watchdog supports. Takes effect at the next boot.
+	sudo mkdir -p /etc/systemd/system.conf.d
+	@printf '[Manager]\nRuntimeWatchdogSec=15\nRebootWatchdogSec=2min\n' | sudo tee /etc/systemd/system.conf.d/goalstick-watchdog.conf > /dev/null
 	@# Install service
 	sed 's|__INSTALL_DIR__|$(DEPLOY_DIR)|g' $(SERVICE_TEMPLATE) | sudo tee /etc/systemd/system/goalstick.service > /dev/null
 	sudo systemctl daemon-reload
@@ -251,6 +260,7 @@ deploy:
 	@# Copy setup scripts
 	sudo mkdir -p $(DEPLOY_DIR)/scripts
 	sudo cp scripts/setup-readonly.sh $(DEPLOY_DIR)/scripts/ 2>/dev/null || true
+	sudo cp scripts/bt-diagnose.sh $(DEPLOY_DIR)/scripts/ 2>/dev/null || true
 	sudo chmod +x $(DEPLOY_DIR)/scripts/*.sh 2>/dev/null || true
 	@echo ""
 	@echo "Deployment complete!"
