@@ -25,6 +25,15 @@ BLUETOOTH_PACKAGED_UNIT = Path("/lib/systemd/system/bluetooth.service")
 BLUETOOTH_COMPAT_DROPIN = Path("/etc/systemd/system/bluetooth.service.d/goalstick-compat.conf")
 INSTALLED_UNIT_PATH = Path("/etc/systemd/system/goalstick.service")
 
+# While this file exists the device takes no updates at all: no new GoalStick
+# code and no system packages. For a stick that is being worked on:
+#   sudo touch /etc/goalstick/hold-updates     (and rm to let updates resume)
+UPDATE_HOLD_PATH = Path("/etc/goalstick/hold-updates")
+
+
+def updates_held() -> bool:
+    return UPDATE_HOLD_PATH.exists()
+
 
 def _load_state() -> dict:
     try:

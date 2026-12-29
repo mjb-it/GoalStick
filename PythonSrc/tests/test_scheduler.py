@@ -9,7 +9,7 @@ import pytest
 sys.modules['nhlpy'] = MagicMock()
 
 import StickCheck.scheduler as sched_mod
-from StickCheck import maintenance
+from StickCheck import auto_update, maintenance
 from StickCheck.scheduler import StickCheckScheduler, SchedulerConfig, ScheduleUnavailable
 from StickCheck.scorekeeper import NoGamesToday
 
@@ -521,3 +521,43 @@ class TestRunLoop:
         monkeypatch.setattr(scheduler, "run_daily_cycle", cycle)
         scheduler.start()
         assert scheduler.running is False
+
+
+class TestUpdatesOnHold:
+    """`sudo touch /etc/goalstick/hold-updates` keeps a device on the code and packages it has."""
+
+    @pytest.fixture
+    def held(self, scheduler, monkeypatch, tmp_path):
+        self.ran = []
+        hold = tmp_path / "hold-updates"
+        hold.touch()
+        monkeypatch.setattr(auto_update, "UPDATE_HOLD_PATH", hold, raising=False)
+        monkeypatch.setattr(sched_mod, "is_overlay_active", lambda: False)
+        monkeypatch.setattr(sched_mod, "overlay_reenable_pending", lambda: False)
+        monkeypatch.setattr(sched_mod, "system_update_due", lambda now=None: True)
+        monkeypatch.setattr(sched_mod, "code_check_due", lambda today=None: True)
+        monkeypatch.setattr(sched_mod, "run_system_updates", lambda: self.ran.append("system") or True)
+        monkeypatch.setattr(sched_mod, "record_system_update", lambda now=None: None)
+        monkeypatch.setattr(sched_mod, "record_code_check", lambda today=None: None)
+        monkeypatch.setattr(sched_mod, "updates_available", lambda: self.ran.append("checked") or True)
+        monkeypatch.setattr(sched_mod, "update_code", lambda: self.ran.append("code") or True)
+        monkeypatch.setattr(sched_mod, "check_esp32_changes", lambda: False)
+        monkeypatch.setattr(sched_mod, "apply_install_fixups", lambda: None)
+        monkeypatch.setattr(sched_mod.subprocess, "run", lambda cmd, **k: self.ran.append(" ".join(cmd)))
+        scheduler.game_schedule = None
+        self.hold = hold
+        return scheduler
+
+    def test_system_packages_are_left_alone(self, held):
+        held._run_system_update_if_due()
+        assert self.ran == []
+
+    def test_new_code_is_not_fetched_or_installed(self, held):
+        held._run_code_update()
+        assert self.ran == []
+
+    def test_updates_resume_when_the_hold_is_removed(self, held):
+        self.hold.unlink()
+        held._run_system_update_if_due()
+        held._run_code_update()
+        assert "system" in self.ran and "code" in self.ran

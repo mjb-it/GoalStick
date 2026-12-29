@@ -15,6 +15,7 @@ from .esp32_reset import ESP32Reset, ResetConfig
 from .auto_update import (
     updates_available, update_code, run_system_updates, is_overlay_active,
     disable_overlay_for_update, enable_overlay_after_update, overlay_reenable_pending,
+    updates_held, UPDATE_HOLD_PATH,
     clear_overlay_reenable, check_esp32_changes, update_esp32_firmware,
     code_check_due, record_code_check, system_update_due, record_system_update,
     apply_install_fixups,
@@ -588,6 +589,9 @@ class StickCheckScheduler:
     def _run_code_update(self) -> None:
         """Check for new GoalStick code (once a day) and install it."""
         try:
+            if updates_held():
+                log.info(f"Updates are on hold ({UPDATE_HOLD_PATH} exists) - not checking for new code")
+                return
             overlay_active = is_overlay_active()
             reenable_overlay = overlay_reenable_pending()
 
@@ -649,6 +653,9 @@ class StickCheckScheduler:
     def _run_system_update_if_due(self) -> None:
         """Weekly system package upgrade, kept well clear of game time."""
         try:
+            if updates_held():
+                log.info(f"Updates are on hold ({UPDATE_HOLD_PATH} exists) - leaving system packages alone")
+                return
             if not system_update_due(self._wall_time()):
                 return
             if is_overlay_active():

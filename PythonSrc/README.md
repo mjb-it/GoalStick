@@ -248,6 +248,14 @@ The service automatically:
   `dpkg --configure -a` to finish a run that was interrupted anyway. The
   network watchdog does not reboot while either kind of update is running.
 
+To keep a stick on exactly what it has (while working on it, say), put
+updates on hold. Neither kind runs while the file exists:
+
+```bash
+sudo touch /etc/goalstick/hold-updates   # hold
+sudo rm /etc/goalstick/hold-updates      # resume
+```
+
 Rollback:
 - After an update the service must stay up for 5 minutes before the update
   counts as good. Until then every service start is counted
