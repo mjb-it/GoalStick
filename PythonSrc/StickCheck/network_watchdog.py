@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional, Tuple
 
+from . import maintenance
 from .system_files import atomic_write_text
 
 log = logging.getLogger(__name__)
@@ -197,6 +198,12 @@ class NetworkWatchdog:
             self._restart_interface()
 
         if self._consecutive_failures >= self.config.failure_threshold:
+            if maintenance.in_progress():
+                # Rebooting halfway through dpkg or pip does more damage than
+                # the outage. The count is kept, so the reboot happens on the
+                # first failed check after the work finishes.
+                log.warning(f"Network watchdog: reboot deferred ({maintenance.current()} in progress)")
+                return
             log.error(f"Network down for ~{self._consecutive_failures * self.config.check_interval}s")
             if not self._reboot_system():
                 # Budget exhausted: keep bouncing the interface periodically.

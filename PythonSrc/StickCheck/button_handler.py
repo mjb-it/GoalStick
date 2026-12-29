@@ -99,7 +99,9 @@ class ButtonHandler:
                 if self._button_state == ButtonState.RELEASED:
                     # Button just pressed
                     self._button_state = ButtonState.PRESSED
-                    self._press_start_time = time.time()
+                    # Monotonic: the wall clock can be stepped by days when
+                    # NTP first syncs, which would read as a very long hold.
+                    self._press_start_time = time.monotonic()
                     hold_triggered = False
                     long_hold_triggered = False
                     log.debug("Button pressed")
@@ -109,7 +111,7 @@ class ButtonHandler:
                 
                 elif self._button_state in (ButtonState.PRESSED, ButtonState.HELD):
                     # Check hold duration
-                    elapsed = time.time() - self._press_start_time
+                    elapsed = time.monotonic() - self._press_start_time
                     
                     # Check for long hold first (10s default)
                     if elapsed >= self.config.long_hold_time and not long_hold_triggered:

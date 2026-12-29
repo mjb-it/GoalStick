@@ -117,6 +117,9 @@ class MessageFramer:
 
             try:
                 obj, end = self._decoder.raw_decode(stripped)
+            except RecursionError as e:
+                # Thousands of nested brackets. Never valid for this protocol.
+                raise FramingError("message nested too deeply") from e
             except json.JSONDecodeError:
                 newline = stripped.find("\n")
                 if newline != -1:
@@ -160,7 +163,8 @@ class CommandHandler:
         self.config_store = config_store or ConfigStore()
         self.allow_wifi = allow_wifi
         self.on_config_received = on_config_received
-        self._last_test_goal = 0.0
+        # -inf, not 0: time.monotonic() may itself be only seconds old.
+        self._last_test_goal = float("-inf")
         self.last_received_config: Optional[ReceivedConfig] = None
 
     # -- helpers ----------------------------------------------------------
@@ -283,14 +287,6 @@ class CommandHandler:
         if wants_wifi and not self.allow_wifi:
             return self._error("wifi configuration requires pairing mode")
 
-        log.info(f"Received config - Team: {team}, Delay: {delay}, WiFi: {'yes' if wants_wifi else 'no'}")
-
-        # --- apply --------------------------------------------------------
-        if team is not None or delay is not None:
-            if not self.config_store.update(team_abbr=team, celebration_delay_seconds=delay):
-                return self._error("failed to save configuration")
-
-        wifi_result = "skipped"
         if wants_wifi:
             from .wifi_config import configure_wifi, validate_ssid, validate_passphrase, WifiValidationError
             try:
@@ -299,6 +295,15 @@ class CommandHandler:
             except WifiValidationError as e:
                 return self._error(f"invalid wifi credentials: {e}")
 
+        log.info(f"Received config - Team: {team}, Delay: {delay}, WiFi: {'yes' if wants_wifi else 'no'}")
+
+        # --- apply (only once the whole message has been validated) --------
+        if team is not None or delay is not None:
+            if not self.config_store.update(team_abbr=team, celebration_delay_seconds=delay):
+                return self._error("failed to save configuration")
+
+        wifi_result = "skipped"
+        if wants_wifi:
             if configure_wifi(ssid, password):
                 log.info(f"WiFi configured for network: {ssid}")
                 wifi_result = "ok"
@@ -371,8 +376,22 @@ def _set_scan_mode(discoverable: bool) -> None:
     ok, output = _run_command(["sudo", "hciconfig", "hci0", mode])
     if not ok:
         log.warning(f"hciconfig {mode} failed: {output.strip()}")
+    if discoverable:
+        # bluetoothd switches discoverable mode off again after
+        # DiscoverableTimeout, 180 s by default; from then on only a phone
+        # that already knows our address can connect. 0 = no timer. The
+        # servers here turn discoverable off themselves when they are done.
+        _run_command(["bluetoothctl", "discoverable-timeout", "0"])
     _run_command(["bluetoothctl", "discoverable", "on" if discoverable else "off"])
     _run_command(["bluetoothctl", "pairable", "on" if discoverable else "off"])
+
+
+def _adapter_ready(discoverable: bool) -> bool:
+    """True if hci0 is up and in the scan mode we set (bluetoothd restarts reset both)."""
+    ok, status = _run_command(["hciconfig", "hci0"])
+    if not ok or "UP RUNNING" not in status or "PSCAN" not in status:
+        return False
+    return "ISCAN" in status or not discoverable
 
 
 def _set_device_name(name: str) -> None:
@@ -434,7 +453,22 @@ def _get_local_bluetooth_address() -> Optional[str]:
     return None
 
 
+def _sdp_record_present(channel: int) -> bool:
+    ok, output = _run_command(["sdptool", "browse", "local"])
+    if not ok:
+        return False
+    # Records are separated by blank lines; ours names Serial Port and our channel.
+    for record in output.split("\n\n"):
+        if "Serial Port" in record and re.search(rf"Channel:\s*{channel}\b", record):
+            return True
+    return False
+
+
 def _register_sdp_service(channel: int) -> None:
+    # bluetoothd keeps every record it is given, so adding one at each start
+    # piles up duplicates; a bluetoothd restart, on the other hand, loses it.
+    if _sdp_record_present(channel):
+        return
     ok, output = _run_command(["sudo", "sdptool", "add", "--channel", str(channel), "SP"])
     if ok:
         log.info(f"Registered SPP service on channel {channel}")
@@ -498,6 +532,10 @@ def _serve_client(client_socket: socket.socket, handler: CommandHandler,
                 client_socket.sendall(encode_response(response))
     except (OSError, ConnectionError) as e:
         log.warning(f"Bluetooth client connection error: {e}")
+    except Exception:
+        # Whatever a client manages to trigger costs it its connection,
+        # never the server.
+        log.exception("Unexpected error serving Bluetooth client - dropping it")
 
 
 # ---------------------------------------------------------------------------
@@ -710,13 +748,22 @@ class BluetoothCommandServer:
     Background Bluetooth server that accepts commands from the Android app
     during normal operation (get_config, test_goal, team/delay changes).
     WiFi changes are refused; they require pairing mode.
+
+    The listener is supervised: whatever goes wrong (the adapter resets,
+    bluetoothd is restarted by a package upgrade, an unexpected error), it is
+    torn down and rebuilt after a short pause for as long as the server is
+    meant to be running.
     """
 
     CLIENT_IDLE_TIMEOUT = 60
     BIND_RETRY_SECONDS = 10
+    RESTART_BACKOFF_SECONDS = 5
+    # How often an idle listener checks the adapter is still up and visible
+    ADAPTER_CHECK_SECONDS = 300
 
     def __init__(self, led_controller=None, config_store: Optional[ConfigStore] = None,
-                 channel: int = 1, discoverable: bool = True):
+                 channel: int = 1, discoverable: bool = True,
+                 on_config_changed: Optional[Callable[[], None]] = None):
         self.led_controller = led_controller
         self.config_store = config_store or ConfigStore()
         self.channel = channel
@@ -724,88 +771,136 @@ class BluetoothCommandServer:
         # Set False to require pairing mode for discovery (the app must then
         # remember the device address).
         self.discoverable = discoverable
-        self._running = False
+        self._on_config_changed = on_config_changed
+        self._lock = threading.Lock()
+        # Each start() gets its own stop flag, so a thread from an earlier
+        # start can never be revived by a later one.
+        self._stop_event: Optional[threading.Event] = None
         self._server_socket: Optional[socket.socket] = None
+        self._client_socket: Optional[socket.socket] = None
         self._thread: Optional[threading.Thread] = None
 
-    def _server_loop(self) -> None:
-        log.info("Background Bluetooth command server starting...")
-        handler = CommandHandler(
-            led_controller=self.led_controller,
-            config_store=self.config_store,
-            allow_wifi=False,
-        )
+    def _config_received(self, _received: ReceivedConfig) -> None:
+        if self._on_config_changed:
+            self._on_config_changed()
 
+    def _prepare_adapter(self) -> None:
         _ensure_adapter_up()
         _set_scan_mode(discoverable=self.discoverable)
         _register_sdp_service(self.channel)
 
+    def _listen_and_serve(self, handler: CommandHandler, stop: threading.Event) -> None:
+        """One life of the listening socket. Returns or raises when it is no longer usable."""
+        self._prepare_adapter()
+
+        server_socket = None
         try:
             # The channel may still be held briefly after pairing mode, or the
             # adapter may not be ready yet: keep trying while we are running.
-            while self._running and self._server_socket is None:
+            while server_socket is None:
+                if stop.is_set():
+                    return
                 try:
-                    self._server_socket = _create_server_socket(self.channel, accept_timeout=5)
+                    server_socket = _create_server_socket(self.channel, accept_timeout=5)
                 except (OSError, RuntimeError) as e:
                     log.warning(f"Background BT server could not listen ({e}); retrying in {self.BIND_RETRY_SECONDS}s")
-                    for _ in range(self.BIND_RETRY_SECONDS):
-                        if not self._running:
-                            break
-                        time.sleep(1)
-            if not self._running:
-                return
+                    if stop.wait(self.BIND_RETRY_SECONDS):
+                        return
+            with self._lock:
+                self._server_socket = server_socket
             log.info(f"Background Bluetooth command server listening on channel {self.channel}")
 
-            while self._running:
+            last_adapter_check = time.monotonic()
+            while not stop.is_set():
                 try:
-                    client_socket, client_info = self._server_socket.accept()
+                    client_socket, client_info = server_socket.accept()
                 except socket.timeout:
+                    if time.monotonic() - last_adapter_check >= self.ADAPTER_CHECK_SECONDS:
+                        last_adapter_check = time.monotonic()
+                        if not _adapter_ready(self.discoverable):
+                            log.warning("Bluetooth adapter lost its state - setting it up again")
+                            self._prepare_adapter()
                     continue
-                except OSError as e:
-                    if self._running:
-                        log.error(f"Background BT server accept error: {e}")
-                    break
+                # Any other accept error propagates: the listener is rebuilt.
 
                 log.info(f"Background BT server: client connected from {client_info}")
+                with self._lock:
+                    self._client_socket = client_socket
                 try:
-                    _serve_client(client_socket, handler, self.CLIENT_IDLE_TIMEOUT, lambda: self._running)
+                    _serve_client(client_socket, handler, self.CLIENT_IDLE_TIMEOUT, lambda: not stop.is_set())
                 finally:
+                    with self._lock:
+                        self._client_socket = None
                     try:
                         client_socket.close()
                     except OSError:
                         pass
                     log.info("Background BT server: client disconnected")
-
-        except Exception as e:
-            log.error(f"Background BT server error: {e}")
         finally:
-            if self._server_socket:
+            with self._lock:
+                if self._server_socket is server_socket:
+                    self._server_socket = None
+            if server_socket is not None:
                 try:
-                    self._server_socket.close()
+                    server_socket.close()
                 except OSError:
                     pass
-                self._server_socket = None
-            self._running = False
-            log.info("Background Bluetooth command server stopped")
+
+    def _run(self, stop: threading.Event) -> None:
+        log.info("Background Bluetooth command server starting...")
+        handler = CommandHandler(
+            led_controller=self.led_controller,
+            config_store=self.config_store,
+            allow_wifi=False,
+            on_config_received=self._config_received,
+        )
+        while not stop.is_set():
+            try:
+                self._listen_and_serve(handler, stop)
+            except Exception as e:
+                if not stop.is_set():
+                    log.error(f"Background BT server error: {e}")
+            if stop.wait(self.RESTART_BACKOFF_SECONDS):
+                break
+            log.info("Restarting background Bluetooth listener...")
+        log.info("Background Bluetooth command server stopped")
 
     def start(self) -> bool:
-        if self._running:
+        if self.is_running():
             return True
-        self._running = True
-        self._thread = threading.Thread(target=self._server_loop, daemon=True, name="BluetoothCommandServer")
+        stop = threading.Event()
+        self._stop_event = stop
+        self._thread = threading.Thread(target=self._run, args=(stop,), daemon=True,
+                                        name="BluetoothCommandServer")
         self._thread.start()
         return True
 
     def stop(self) -> None:
         log.info("Stopping background Bluetooth command server...")
-        self._running = False
-        if self._server_socket:
+        if self._stop_event:
+            self._stop_event.set()
+        with self._lock:
+            server_socket, client_socket = self._server_socket, self._client_socket
+        # Hang up on a connected client too: its thread would otherwise sit
+        # in recv() until the idle timeout, still answering as the
+        # background (no WiFi) server while pairing mode is starting.
+        if client_socket is not None:
             try:
-                self._server_socket.close()
+                client_socket.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                client_socket.close()
+            except OSError:
+                pass
+        if server_socket is not None:
+            try:
+                server_socket.close()
             except OSError:
                 pass
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=7.0)
 
     def is_running(self) -> bool:
-        return self._running
+        return bool(self._thread and self._thread.is_alive()
+                    and self._stop_event and not self._stop_event.is_set())

@@ -83,57 +83,97 @@ class TestNetworkManagerKeyfile:
         kf = build_nm_keyfile("Net", " leadingspace")
         assert "psk=\\s" + "leadingspace" in kf
 
-    def test_nmcli_backend_writes_0600_and_activates(self, monkeypatch, temp_dir):
-        written = {}
-        commands = []
-
-        def fake_write(path, content, mode=0o600):
-            written["path"] = path
-            written["content"] = content
-            written["mode"] = mode
-            return True
-
-        class Result:
-            def __init__(self, rc):
-                self.returncode = rc
-                self.stderr = ""
-                self.stdout = ""
-
-        def fake_run(cmd, **kwargs):
-            commands.append(cmd)
-            return Result(0)
-
-        monkeypatch.setattr(wc, "write_system_file", fake_write)
-        monkeypatch.setattr(wc.subprocess, "run", fake_run)
-
+    def test_nmcli_backend_writes_0600_and_activates(self, nm):
         assert wc._configure_with_nmcli("Home", "goodpassword") is True
-        assert written["mode"] == 0o600
-        assert written["path"] == wc.NM_PROFILE_PATH
-        assert "psk=goodpassword" in written["content"]
+        (path, content, mode), = nm.written
+        assert mode == 0o600
+        assert path.parent == nm.dir and path.name.startswith("goalstick-wifi")
+        assert "psk=goodpassword" in content
         # The password never appears on any command line
-        for cmd in commands:
+        for cmd in nm.commands:
             assert "goodpassword" not in " ".join(cmd)
-        assert any("reload" in cmd for cmd in commands)
-        assert any("up" in cmd for cmd in commands)
+        assert any("reload" in cmd for cmd in nm.commands)
+        assert any("up" in cmd for cmd in nm.commands)
 
-    def test_nmcli_backend_removes_profile_on_activation_failure(self, monkeypatch):
-        commands = []
-
-        class Result:
-            def __init__(self, rc):
-                self.returncode = rc
-                self.stderr = "Secrets were required"
-                self.stdout = ""
-
-        def fake_run(cmd, **kwargs):
-            commands.append(cmd)
-            return Result(1 if "up" in cmd else 0)
-
-        monkeypatch.setattr(wc, "write_system_file", lambda *a, **k: True)
-        monkeypatch.setattr(wc.subprocess, "run", fake_run)
-
+    def test_nmcli_backend_removes_profile_on_activation_failure(self, nm):
+        nm.fail_activation = True
         assert wc._configure_with_nmcli("Home", "wrongpassword") is False
-        assert any("delete" in cmd for cmd in commands)
+        assert list(nm.dir.glob("goalstick-wifi*")) == []
+
+    def test_working_profile_survives_a_failed_change(self, nm):
+        # A typo while switching networks must not cost the network we have.
+        old = nm.dir / "goalstick-wifi.nmconnection"
+        old.write_text("[connection]\nid=Home\n")
+        nm.fail_activation = True
+        assert wc._configure_with_nmcli("NewNet", "typo-password") is False
+        assert old.read_text() == "[connection]\nid=Home\n"
+        assert list(nm.dir.glob("goalstick-wifi*")) == [old]
+
+    def test_failed_change_reconnects_to_the_previous_network(self, nm):
+        (nm.dir / "goalstick-wifi.nmconnection").write_text("[connection]\nid=Home\n")
+        nm.fail_activation = True
+        wc._configure_with_nmcli("NewNet", "typo-password")
+        assert ["sudo", "nmcli", "device", "connect", wc.WIFI_INTERFACE] in nm.commands
+
+    def test_old_profile_is_replaced_once_the_new_one_works(self, nm):
+        old = nm.dir / "goalstick-wifi.nmconnection"
+        old.write_text("[connection]\nid=Home\n")
+        assert wc._configure_with_nmcli("NewNet", "goodpassword") is True
+        remaining = list(nm.dir.glob("goalstick-wifi*"))
+        assert len(remaining) == 1 and remaining[0] != old
+        assert "psk=goodpassword" in remaining[0].read_text()
+
+    def test_other_peoples_profiles_are_left_alone(self, nm):
+        other = nm.dir / "preconfigured.nmconnection"
+        other.write_text("x")
+        assert wc._configure_with_nmcli("NewNet", "goodpassword") is True
+        assert other.exists()
+
+    def test_activation_timeout_cleans_up(self, nm):
+        nm.timeout_activation = True
+        assert wc._configure_with_nmcli("Home", "goodpassword") is False
+        assert list(nm.dir.glob("goalstick-wifi*")) == []
+
+
+@pytest.fixture
+def nm(monkeypatch, temp_dir):
+    """A fake NetworkManager: profile files in a temp dir, nmcli recorded."""
+
+    class Env:
+        dir = temp_dir
+        commands = []
+        written = []
+        fail_activation = False
+        timeout_activation = False
+
+    env = Env()
+    env.commands = []
+    env.written = []
+
+    class Result:
+        def __init__(self, rc):
+            self.returncode = rc
+            self.stderr = "Secrets were required" if rc else ""
+            self.stdout = ""
+
+    def fake_write(path, content, mode=0o600):
+        env.written.append((path, content, mode))
+        path.write_text(content)
+        return True
+
+    def fake_run(cmd, **kwargs):
+        env.commands.append(cmd)
+        if "up" in cmd:
+            if env.timeout_activation:
+                raise wc.subprocess.TimeoutExpired(cmd, 60)
+            return Result(1 if env.fail_activation else 0)
+        return Result(0)
+
+    monkeypatch.setattr(wc, "NM_CONNECTIONS_DIR", temp_dir)
+    monkeypatch.setattr(wc, "NM_PROFILE_PATH", temp_dir / "goalstick-wifi.nmconnection")
+    monkeypatch.setattr(wc, "write_system_file", fake_write)
+    monkeypatch.setattr(wc.subprocess, "run", fake_run)
+    return env
 
 
 class TestWpaSupplicantConf:

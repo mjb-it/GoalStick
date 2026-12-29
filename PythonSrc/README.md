@@ -65,6 +65,11 @@ The LED strip is used for status indication. No separate status LED needed.
 | Red | Solid | Error |
 | Red | Fast blink | No network connectivity |
 
+Status colours use the firmware's solid-colour command (`S:RRGGBB`). An ESP32
+still running firmware from before that command existed is detected (it does
+not answer the version query `V`) and is driven with the celebration command
+instead, at a slower blink so its serial buffer cannot overflow.
+
 ## Installation
 
 ### Option 1: Pre-Built Image (Easiest)
@@ -111,10 +116,15 @@ echo "enable_uart=1" | sudo tee -a /boot/firmware/config.txt
 sudo reboot
 ```
 
-Enable Bluetooth compatibility mode for SPP:
+Enable Bluetooth compatibility mode for SPP. Use a drop-in rather than editing
+`/lib/systemd/system/bluetooth.service`: package upgrades replace that file
+and the flag would be lost (`make deploy` and the service itself install the
+same drop-in if it is missing):
 
 ```bash
-sudo sed -i 's/ExecStart=\/usr\/libexec\/bluetooth\/bluetoothd/ExecStart=\/usr\/libexec\/bluetooth\/bluetoothd -C/' /lib/systemd/system/bluetooth.service
+sudo mkdir -p /etc/systemd/system/bluetooth.service.d
+printf '[Service]\nExecStart=\nExecStart=/usr/libexec/bluetooth/bluetoothd --compat\n' \
+  | sudo tee /etc/systemd/system/bluetooth.service.d/goalstick-compat.conf
 sudo systemctl daemon-reload
 sudo systemctl restart bluetooth
 ```
@@ -198,8 +208,10 @@ make service-uninstall
 | `/opt/goalstick` | Application code (production) |
 | `/etc/goalstick/config.json` | Configuration file (written atomically) |
 | `/etc/goalstick/network_watchdog.json` | Network watchdog reboot counter |
+| `/etc/goalstick/update_state.json` | Update bookkeeping: last check, last system upgrade, update awaiting confirmation, commit that was rolled back |
 | `/etc/goalstick/update-allowed-signers` | Optional: SSH keys allowed to sign updates |
-| `/etc/NetworkManager/system-connections/goalstick-wifi.nmconnection` | WiFi profile written during pairing (mode 0600) |
+| `/etc/NetworkManager/system-connections/goalstick-wifi-*.nmconnection` | WiFi profile written during pairing (mode 0600) |
+| `/etc/systemd/system/bluetooth.service.d/goalstick-compat.conf` | Keeps `bluetoothd --compat` across bluez upgrades |
 | `/var/log/goalstick/goalstick.log` | Log file (rotates weekly) |
 
 ## Manual Usage
@@ -226,8 +238,30 @@ python main.py --show-team
 ## Auto-Updates
 
 The service automatically:
-- **Daily (8 AM)**: Fast-forwards to the tracked upstream branch and reinstalls the package
-- **Weekly (Sundays)**: Runs system security updates
+- **Once a day** (at the 8 AM check, or at the first start of the day):
+  fast-forwards to the tracked upstream branch and reinstalls the package.
+  A check that could not reach the remote is retried at the next cycle
+  instead of counting as "nothing new".
+- **Once a week**: runs `apt-get upgrade`. It is postponed when today's game
+  starts within 3 hours, runs in its own systemd unit so a restart of the
+  GoalStick service cannot kill dpkg half-way, and starts with
+  `dpkg --configure -a` to finish a run that was interrupted anyway. The
+  network watchdog does not reboot while either kind of update is running.
+
+Rollback:
+- After an update the service must stay up for 5 minutes before the update
+  counts as good. Until then every service start is counted
+  (`update_guard.py`, run from `ExecStartPre` and again at the top of
+  `main.py`). On the third start without a confirmation the checkout is put
+  back on the previous commit, the package is reinstalled, and the bad commit
+  is remembered so it is not installed again; the next newer commit is.
+- If `pip install` fails during an update, the checkout is reset to the
+  commit it came from straight away.
+- The guard uses only the standard library and the system Python, so it
+  still runs when the application code or the virtualenv is what broke.
+- The installed systemd unit is compared with `goalstick.service` in the
+  checkout at every start and after every update, and replaced when they
+  differ (after `systemd-analyze verify`).
 
 Safeguards:
 - Updates are only taken from an `https://` remote and only when upstream is a
@@ -251,14 +285,46 @@ Safeguards:
 ## Reliability Behaviour
 
 - **systemd watchdog**: the service pings systemd every 20s from a dedicated
-  thread in every mode (normal, waiting for WiFi, pairing). A hung process is
-  restarted within 60s.
+  thread in every mode (normal, waiting for WiFi, pairing), but only while
+  the scheduler loop has reported in during the last 5 minutes. A hung
+  process, or a hung scheduler inside a live process, is restarted.
+- **Restarts never give up**: the unit has no start limit
+  (`StartLimitIntervalSec=0`), so repeated failures cannot leave it in the
+  `failed` state. A bad update is handled by the rollback described above.
+- **Hardware watchdog**: `make deploy` sets `RuntimeWatchdogSec=15`, so the
+  Pi's own watchdog resets the board if systemd stops responding.
 - **Scheduler**: an unexpected error in the daily cycle is logged with a
   traceback and the cycle retries after 60s instead of exiting.
-- **Clock jumps**: long sleeps are taken in 60s chunks against the wall clock,
-  so an NTP step after boot does not delay the daily check by a day.
-- **Game states**: `FINAL`/`OFF` and postponed/suspended/cancelled games
+- **Clock**: at start the scheduler waits up to 90s for NTP (the Pi has no
+  battery clock, so until then "today" may be the wrong day). Long sleeps are
+  taken in chunks, and if the wall clock moves by more than 2 minutes
+  against the monotonic clock the day is planned again. Button holds and the
+  factory-reset uptime guard are timed with the monotonic clock.
+- **Schedule lookups**: if the NHL schedule cannot be fetched, the lookup is
+  retried (15s, doubling to 5 minutes) until it works. Only an answer that
+  says there is no game is treated as "no game today".
+- **Live game**: scores are polled every 2s. The first successful poll only
+  records the score, so a restart in the middle of a game does not replay
+  goals that were already scored. Failed polls back off up to 30s, and
+  monitoring ends 6 hours after the scheduled start whatever the API says.
+- **Celebration delay** runs on a timer; polling continues during it, so a
+  second goal inside the delay is not missed.
+- **Team change** in the app takes effect immediately: the day is planned
+  again for the new team.
+- **Game states**: `OVER`/`FINAL`/`OFF` and postponed/suspended/cancelled games
   (`gameScheduleState` of `PPD`/`SUSP`/`CNCL`) end monitoring immediately.
+- **Bluetooth listener**: if the listening socket fails (adapter reset,
+  bluetoothd restarted by an upgrade) it is rebuilt after 5s, for as long as
+  the service runs. Every 5 minutes an idle listener checks that the adapter
+  is still up and discoverable and sets it up again if not. A client that
+  sends malformed or deeply nested JSON loses its connection; the listener
+  carries on.
+- **WiFi changes** are tried before they replace anything: the new profile
+  is written beside the current one and activated, and the old profile is
+  removed only once the new one has connected. A wrong password leaves the
+  stick on the network it had.
+- **Factory reset** needs two long holds within 60s; a single long hold
+  disarms itself.
 - **Network watchdog**: after 5 minutes offline the WiFi interface is
   restarted; after 15 minutes the Pi reboots, at most 3 times in a row
   without connectivity returning. Connectivity is probed with ping and a TCP
@@ -324,31 +390,67 @@ sudo reboot
 
 This sets up:
 - **Overlay filesystem** - Root is read-only, changes go to RAM
-- **Persistent storage** - Config, WiFi, and Bluetooth survive reboots
+- **Persistent storage** - Config, WiFi, and Bluetooth survive reboots. They
+  live in a 64 MB ext4 image, `goalstick-persistent.img`, on the boot
+  partition (which the overlay does not cover), mounted at `/persistent`
+  and bind-mounted over the directories below
 - **tmpfs logs** - Logs are in RAM (lost on reboot, but viewable via `journalctl`)
+
+The script must be run with the overlay **off**; it refuses otherwise.
 
 ### Persistent Data Locations
 
-| Data | Location |
-|------|----------|
-| GoalStick config | `/persistent/goalstick/` |
-| Bluetooth pairings | `/persistent/bluetooth/` |
-| WiFi credentials | `/persistent/wpa_supplicant/` |
+| Data | Location | Mounted over |
+|------|----------|--------------|
+| GoalStick config and update state | `/persistent/goalstick/` | `/etc/goalstick` |
+| Bluetooth adapter state | `/persistent/bluetooth/lib/` | `/var/lib/bluetooth` |
+| WiFi profiles (NetworkManager) | `/persistent/NetworkManager/` | `/etc/NetworkManager/system-connections` |
+| WiFi config (wpa_supplicant) | `/persistent/wpa_supplicant/` | `/etc/wpa_supplicant` |
+
+If the image cannot be mounted the Pi still boots, on the settings that were
+on the root filesystem when the script ran. `goalstick-status` says whether
+persistent storage is mounted.
+
+### Upgrading a device set up with the earlier script
+
+The first version of `setup-readonly.sh` created `/persistent` as an ordinary
+directory on the root filesystem. The overlay covers that directory too, so a
+team or WiFi network chosen in the app was lost at the next reboot. To move
+such a device to real persistent storage:
+
+```bash
+sudo overlayroot-chroot sh -c 'echo "overlayroot=\"\"" > /etc/overlayroot.conf'
+sudo reboot
+# after the reboot (overlay off):
+cd /opt/goalstick && sudo scripts/setup-readonly.sh
+sudo reboot
+```
 
 ### Helper Commands
 
 ```bash
-goalstick-status  # Check if overlay is active
-goalstick-rw      # Instructions to disable overlay for manual changes
+goalstick-status  # Check if overlay is active and persistent storage is mounted
+goalstick-rw      # Turn the overlay off from the next boot, for manual changes
 goalstick-ro      # Re-enable overlay after changes
 ```
+
+With the overlay active, `/etc/overlayroot.conf` as you see it is a copy in
+RAM; editing it does nothing. `goalstick-rw` changes the real file through
+`overlayroot-chroot`.
 
 ### How Updates Work with Read-Only Root
 
 When updates are available:
-1. Service detects update, disables overlay, reboots
+1. Service detects update, disables overlay (through `overlayroot-chroot`,
+   leaving a marker in `/etc/goalstick`), reboots
 2. On reboot (read-write mode), applies update, re-enables overlay, reboots
 3. On final reboot, system is back to read-only with updates applied
+
+The service reboots in step 1 only if the overlay really was turned off for
+the next boot, and if it finds the marker while the overlay is still active
+it stops trying instead of rebooting again. Weekly system package upgrades
+are skipped while the overlay is active; to apply them, run `goalstick-rw`,
+reboot, upgrade, then `goalstick-ro` and reboot.
 
 ## Troubleshooting
 
@@ -365,6 +467,32 @@ sudo systemctl start goalstick
 ```
 
 ### Bluetooth pairing issues
+
+Run the diagnostics at the moment it fails. It changes nothing; it checks
+each link between the phone and the service (bluetoothd flags, adapter scan
+modes, discoverable timeout, LE, stale bonds, the serial port record, the
+listener, recent logs) and ends with a list of what is wrong:
+
+```bash
+sudo /opt/goalstick/scripts/bt-diagnose.sh
+```
+
+How the connection is meant to behave:
+
+- A stick that has WiFi listens all the time and stays discoverable, so the
+  app can scan for it and connect without the button. The button is needed
+  only to change WiFi.
+- A stick without WiFi (magenta blink) listens only in pairing mode: hold the
+  button 3 seconds until it blinks blue.
+- The stick serves one phone at a time and hangs up on one that has been
+  silent for 60 seconds. The app reopens the link on the next tap, so this is
+  not visible; a second phone may have to wait up to a minute.
+- Entering pairing mode drops the app's connection (the pairing listener
+  replaces the everyday one). The app reconnects on the next request.
+- Never pair the stick from Android's Bluetooth settings. The app does not
+  bond; a bond made in settings makes later connections fail with "incorrect
+  PIN or passkey". Pairing mode clears bonds on the stick; also "Forget" the
+  stick on the phone.
 
 ```bash
 # Check Bluetooth status

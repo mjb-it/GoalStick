@@ -1,11 +1,97 @@
+import json
 import logging
+import os
+import shutil
 import subprocess
-import sys
+import tempfile
 import time
+from datetime import date
 from pathlib import Path
 from typing import Optional
 
+from .system_files import atomic_write_text, write_system_file
+
 log = logging.getLogger(__name__)
+
+# Bookkeeping shared with update_guard.py (which must not import this
+# package): when updates last ran, and the update awaiting confirmation.
+UPDATE_STATE_PATH = Path("/etc/goalstick/update_state.json")
+# Present while the device is booted read-write to take an update; tells the
+# next start to turn the read-only overlay back on.
+OVERLAY_REENABLE_MARKER = Path("/etc/goalstick/.overlay-reenable")
+OVERLAY_CONF_ENABLED = 'overlayroot="tmpfs:swap=1,recurse=0"'
+SYSTEM_UPDATE_INTERVAL_DAYS = 7
+BLUETOOTH_PACKAGED_UNIT = Path("/lib/systemd/system/bluetooth.service")
+BLUETOOTH_COMPAT_DROPIN = Path("/etc/systemd/system/bluetooth.service.d/goalstick-compat.conf")
+INSTALLED_UNIT_PATH = Path("/etc/systemd/system/goalstick.service")
+
+
+def _load_state() -> dict:
+    try:
+        data = json.loads(UPDATE_STATE_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_state(state: dict) -> None:
+    try:
+        atomic_write_text(UPDATE_STATE_PATH, json.dumps(state), mode=0o644)
+    except OSError as e:
+        log.warning(f"Could not save update state: {e}")
+
+
+def code_check_due(today: Optional[date] = None) -> bool:
+    """True until a check for new code has completed today."""
+    today = today or date.today()
+    return _load_state().get("last_code_check") != today.isoformat()
+
+
+def record_code_check(today: Optional[date] = None) -> None:
+    today = today or date.today()
+    state = _load_state()
+    state["last_code_check"] = today.isoformat()
+    _save_state(state)
+
+
+def system_update_due(now: Optional[float] = None) -> bool:
+    """True when system packages were last upgraded a week or more ago."""
+    now = time.time() if now is None else now
+    try:
+        last = float(_load_state().get("last_system_update", 0))
+    except (TypeError, ValueError):
+        last = 0.0
+    # A last-run time in the future means the clock was wrong when it was
+    # recorded; do not let that block updates.
+    return last > now or now - last >= SYSTEM_UPDATE_INTERVAL_DAYS * 86400
+
+
+def record_system_update(now: Optional[float] = None) -> None:
+    state = _load_state()
+    state["last_system_update"] = time.time() if now is None else now
+    _save_state(state)
+
+
+def mark_update_healthy() -> None:
+    """The service stayed up on the new code: stop update_guard counting starts."""
+    state = _load_state()
+    pending = state.get("pending")
+    if not isinstance(pending, dict):
+        return
+    target = str(pending.get("target", ""))
+    try:
+        head = _git(["rev-parse", "HEAD"]).stdout.strip()
+    except Exception:
+        head = ""
+    if head and target and head != target:
+        # We are running something else: update_guard rolled the update back
+        # in RAM on a read-only device. The SD card still holds the bad
+        # commit, so its record has to stay.
+        log.warning(f"Running {head[:10]}, not the pending update {target[:10]} - leaving it unconfirmed")
+        return
+    del state["pending"]
+    _save_state(state)
+    log.info(f"Update to {target[:10]} confirmed healthy")
 
 
 def get_install_dir() -> Path:
@@ -23,60 +109,82 @@ def is_overlay_active() -> bool:
         return False
 
 
+def overlay_reenable_pending() -> bool:
+    return OVERLAY_REENABLE_MARKER.exists()
+
+
+def clear_overlay_reenable() -> None:
+    try:
+        OVERLAY_REENABLE_MARKER.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        log.warning(f"Could not remove {OVERLAY_REENABLE_MARKER}: {e}")
+
+
 def disable_overlay_for_update() -> bool:
     """
-    Disable overlay filesystem to allow updates.
-    Returns True if overlay was disabled (reboot needed after update).
-    Returns False if overlay wasn't active or couldn't be disabled.
+    Turn the read-only overlay off for the next boot so an update can be
+    written to the SD card, and leave a marker so that boot turns it back on.
+
+    With the overlay active, /etc/overlayroot.conf as seen by this process
+    lives in RAM: a change made there is gone after the reboot, and rebooting
+    on the strength of it would loop forever. The change is therefore made on
+    the real root filesystem through overlayroot-chroot.
+
+    Returns True only if the next boot will be read-write.
     """
     if not is_overlay_active():
         return False
-    
+
+    if not shutil.which("overlayroot-chroot"):
+        log.error("Cannot update: overlayroot-chroot not found, so the read-only overlay cannot be turned off")
+        return False
+
+    script = "echo 'overlayroot=\"\"' > /etc/overlayroot.conf"
     try:
+        if os.path.ismount("/persistent"):
+            # Persistent storage is a real filesystem: the marker can be
+            # written from here and will be visible after the reboot.
+            atomic_write_text(OVERLAY_REENABLE_MARKER, "", mode=0o644)
+        else:
+            # Older installs keep /persistent on the root filesystem, where
+            # only a write to the lower layer survives.
+            script += (
+                "; d=/etc/goalstick"
+                "; [ -d /persistent/goalstick ] && d=/persistent/goalstick"
+                f'; mkdir -p "$d" && touch "$d/{OVERLAY_REENABLE_MARKER.name}"'
+            )
+
         log.info("Disabling overlay filesystem for update...")
-        
-        # Write empty overlayroot config to disable it
         result = subprocess.run(
-            ["sudo", "bash", "-c", 'echo \'overlayroot=""\' > /etc/overlayroot.conf'],
+            ["sudo", "overlayroot-chroot", "sh", "-c", script],
             capture_output=True,
             text=True,
-            timeout=10
+            timeout=60
         )
-        
         if result.returncode == 0:
             log.info("Overlay disabled - reboot required to apply updates")
             return True
-        else:
-            log.error(f"Failed to disable overlay: {result.stderr}")
-            return False
-            
+        log.error(f"Failed to disable overlay: {str(result.stderr).strip()}")
     except Exception as e:
         log.error(f"Error disabling overlay: {e}")
-        return False
+
+    clear_overlay_reenable()
+    return False
 
 
 def enable_overlay_after_update() -> bool:
-    """Re-enable overlay filesystem after updates are applied."""
-    try:
-        log.info("Re-enabling overlay filesystem...")
-        
-        result = subprocess.run(
-            ["sudo", "bash", "-c", 'echo \'overlayroot="tmpfs:swap=1,recurse=0"\' > /etc/overlayroot.conf'],
-            capture_output=True,
-            text=True,
-            timeout=10
-        )
-        
-        if result.returncode == 0:
-            log.info("Overlay re-enabled - will activate on next reboot")
-            return True
-        else:
-            log.error(f"Failed to re-enable overlay: {result.stderr}")
-            return False
-            
-    except Exception as e:
-        log.error(f"Error re-enabling overlay: {e}")
+    """Re-enable overlay filesystem after updates are applied (root must be read-write)."""
+    if is_overlay_active():
+        log.error("Cannot re-enable overlay from inside the overlay")
         return False
+    log.info("Re-enabling overlay filesystem...")
+    if write_system_file(Path("/etc/overlayroot.conf"), OVERLAY_CONF_ENABLED + "\n", mode=0o644):
+        log.info("Overlay re-enabled - will activate on next reboot")
+        return True
+    log.error("Failed to re-enable overlay")
+    return False
 
 
 # Only update from an HTTPS remote. The repository is public so there is no
@@ -147,37 +255,52 @@ def _verify_commit_signature(ref: str) -> bool:
     return True
 
 
-def check_for_updates() -> bool:
+def updates_available() -> Optional[bool]:
     """
-    Check if there are updates available on the tracked upstream branch.
-    Returns True if updates are available.
+    Fetch and compare with the tracked upstream branch.
+
+    Returns True if there are new commits to install, False if there are
+    none, and None if that could not be determined (no network, no upstream).
+    None means "ask again later", not "up to date".
     """
     try:
         if not _remote_url_allowed():
-            return False
+            return None
 
         result = _git(["fetch", "--prune"], timeout=60)
         if result.returncode != 0:
             log.warning(f"Git fetch failed: {result.stderr.strip()}")
-            return False
+            return None
 
         upstream = _upstream_ref()
         if not upstream:
             log.warning("Auto-update: current branch has no upstream")
-            return False
+            return None
 
         # Behind if upstream has commits that HEAD does not.
         result = _git(["rev-list", "--count", f"HEAD..{upstream}"])
         if result.returncode != 0:
-            return False
+            return None
         behind = int(result.stdout.strip() or "0")
-        if behind:
-            log.info(f"Auto-update: {behind} new commit(s) available on {upstream}")
-        return behind > 0
+        if not behind:
+            return False
+
+        bad_commit = _load_state().get("bad_commit")
+        if bad_commit and _git(["rev-parse", upstream]).stdout.strip() == bad_commit:
+            log.warning(f"Auto-update: {upstream} is still at {bad_commit[:10]}, which was rolled back - skipping")
+            return False
+
+        log.info(f"Auto-update: {behind} new commit(s) available on {upstream}")
+        return True
 
     except Exception as e:
         log.error(f"Error checking for updates: {e}")
-        return False
+        return None
+
+
+def check_for_updates() -> bool:
+    """True if updates are known to be available on the tracked upstream branch."""
+    return updates_available() is True
 
 
 def update_code() -> bool:
@@ -223,17 +346,35 @@ def update_code() -> bool:
 
         # Reinstall package to pick up any dependency changes
         log.info("Reinstalling package...")
-        result = subprocess.run(
-            [str(venv_pip), "install", "-e", "PythonSrc[dev]"],
-            cwd=install_dir,
-            capture_output=True,
-            text=True,
-            timeout=300
-        )
+        try:
+            result = subprocess.run(
+                [str(venv_pip), "install", "-e", "PythonSrc[rpi]"],
+                cwd=install_dir,
+                capture_output=True,
+                text=True,
+                timeout=300
+            )
+            pip_error = None if result.returncode == 0 else str(result.stderr).strip()
+        except Exception as e:
+            pip_error = str(e)
 
-        if result.returncode != 0:
-            log.error(f"Pip install failed: {result.stderr}")
+        if pip_error is not None:
+            # New code with old dependencies is worse than no update: go
+            # back, so tomorrow's check sees the update again and retries.
+            log.error(f"Pip install failed: {pip_error}")
+            rollback = _git(["reset", "--keep", before], timeout=120)
+            if rollback.returncode != 0:
+                log.error(f"Could not roll back to {before[:10]}: {rollback.stderr.strip()}")
+            else:
+                log.info(f"Rolled back to {before[:10]}")
             return False
+
+        # update_guard.py rolls back to `before` if the service does not
+        # stay up on the new code.
+        state = _load_state()
+        state["pending"] = {"previous": before, "target": target, "starts": 0}
+        state.pop("bad_commit", None)
+        _save_state(state)
 
         log.info("Code update complete!")
         return True
@@ -241,6 +382,117 @@ def update_code() -> bool:
     except Exception as e:
         log.error(f"Error updating code: {e}")
         return False
+
+
+def render_service_unit(template_path: Path, install_dir) -> str:
+    return Path(template_path).read_text(encoding="utf-8").replace("__INSTALL_DIR__", str(install_dir))
+
+
+def refresh_service_unit(template_path: Optional[Path] = None,
+                         installed_path: Optional[Path] = None,
+                         install_dir: Optional[Path] = None) -> bool:
+    """
+    Reinstall the systemd unit when the template in the repository changed,
+    so unit fixes reach devices that only ever auto-update.
+
+    Returns True if a new unit was installed. A unit that systemd-analyze
+    rejects is not installed.
+    """
+    install_dir = install_dir or get_install_dir()
+    template_path = template_path or (Path(install_dir) / "PythonSrc" / "goalstick.service")
+    installed_path = installed_path or INSTALLED_UNIT_PATH
+
+    try:
+        if not installed_path.exists():
+            return False  # not a deployed device
+        rendered = render_service_unit(template_path, install_dir)
+        installed = installed_path.read_text(encoding="utf-8")
+        if installed == rendered:
+            return False
+        if str(install_dir) not in installed:
+            # The installed service runs some other copy of the code (this
+            # is a developer checkout on a deployed Pi). Leave it alone.
+            return False
+
+        if shutil.which("systemd-analyze"):
+            with tempfile.TemporaryDirectory() as tmp:
+                candidate = Path(tmp) / "goalstick.service"
+                candidate.write_text(rendered, encoding="utf-8")
+                check = subprocess.run(["systemd-analyze", "verify", str(candidate)],
+                                       capture_output=True, text=True, timeout=60)
+            if check.returncode != 0:
+                log.error(f"New service unit failed verification - keeping the installed one: "
+                          f"{str(check.stderr).strip()}")
+                return False
+
+        if not write_system_file(installed_path, rendered, mode=0o644):
+            return False
+        subprocess.run(["sudo", "systemctl", "daemon-reload"], capture_output=True, text=True, timeout=60)
+        log.info("Installed updated systemd unit")
+        return True
+    except Exception as e:
+        log.error(f"Could not refresh service unit: {e}")
+        return False
+
+
+def ensure_bluetooth_compat(packaged_unit: Optional[Path] = None,
+                            dropin_path: Optional[Path] = None) -> bool:
+    """
+    Make bluetoothd's --compat flag (needed for `sdptool`, which registers
+    the serial port service) survive package upgrades.
+
+    Earlier installs added the flag by editing the packaged unit file, which
+    the next bluez upgrade silently replaces - after which the app can no
+    longer find the stick. A systemd drop-in is not touched by upgrades.
+
+    Returns True if a drop-in was written.
+    """
+    packaged_unit = packaged_unit or BLUETOOTH_PACKAGED_UNIT
+    dropin_path = dropin_path or BLUETOOTH_COMPAT_DROPIN
+    try:
+        if dropin_path.exists() or not packaged_unit.exists():
+            return False
+        exec_start = None
+        for line in packaged_unit.read_text(encoding="utf-8").splitlines():
+            if line.startswith("ExecStart=") and line[len("ExecStart="):].strip():
+                exec_start = line[len("ExecStart="):].split()
+                break
+        if not exec_start:
+            log.warning("Could not find bluetoothd's ExecStart - not adding --compat drop-in")
+            return False
+
+        had_compat = any(arg in ("--compat", "-C") for arg in exec_start[1:])
+        content = f"[Service]\nExecStart=\nExecStart={exec_start[0]} --compat\n"
+        if not write_system_file(dropin_path, content, mode=0o644):
+            return False
+        subprocess.run(["sudo", "systemctl", "daemon-reload"], capture_output=True, text=True, timeout=60)
+        log.info("Installed bluetoothd --compat drop-in")
+        if not had_compat:
+            # The running bluetoothd was started without it.
+            log.warning("bluetoothd had lost --compat - restarting it")
+            subprocess.run(["sudo", "systemctl", "restart", "bluetooth"],
+                           capture_output=True, text=True, timeout=60)
+        return True
+    except Exception as e:
+        log.error(f"Could not install bluetoothd --compat drop-in: {e}")
+        return False
+
+
+def apply_install_fixups() -> None:
+    """
+    Bring the parts of the installation that live outside the checkout (the
+    systemd unit, the bluetoothd drop-in) in line with the running code.
+
+    Run at every service start as well as after an update: the update that
+    brings in a new version is carried out by the previous version's code,
+    which cannot know what the new one needs. Both steps do nothing when
+    there is nothing to change.
+    """
+    for step in (refresh_service_unit, ensure_bluetooth_compat):
+        try:
+            step()
+        except Exception as e:
+            log.error(f"Install fixup {getattr(step, '__name__', step)} failed: {e}")
 
 
 def update_and_restart() -> None:
@@ -373,43 +625,51 @@ def update_esp32_firmware() -> bool:
         return False
 
 
+# Finish any interrupted dpkg run first, or every later upgrade fails.
+_SYSTEM_UPDATE_SCRIPT = (
+    "dpkg --configure -a"
+    " && apt-get update -qq"
+    " && apt-get upgrade -y -qq"
+    " -o Dpkg::Options::=--force-confold -o Dpkg::Options::=--force-confdef"
+)
+_SYSTEM_UPDATE_UNIT = "goalstick-system-update"
+
+
 def run_system_updates() -> bool:
     """
     Run system package updates (security patches).
+
+    Where systemd-run is available the upgrade runs in its own transient
+    unit: outside this service's memory and CPU limits, and not killed
+    halfway through dpkg if the service restarts.
+
     Returns True if successful.
     """
+    env = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
+    if shutil.which("systemd-run"):
+        cmd = ["systemd-run", "--wait", "--collect", "--quiet", "--pipe",
+               f"--unit={_SYSTEM_UPDATE_UNIT}",
+               "--setenv=DEBIAN_FRONTEND=noninteractive",
+               "sh", "-c", _SYSTEM_UPDATE_SCRIPT]
+    else:
+        cmd = ["sudo", "sh", "-c", _SYSTEM_UPDATE_SCRIPT]
+
     try:
         log.info("Running system updates...")
-        
-        # Update package lists
         result = subprocess.run(
-            ["sudo", "apt-get", "update", "-qq"],
+            cmd,
             capture_output=True,
             text=True,
-            timeout=300
+            env=env,
+            timeout=2400  # 40 minutes max
         )
-        
         if result.returncode != 0:
-            log.warning(f"apt-get update failed: {result.stderr}")
+            log.warning(f"System update failed: {str(result.stderr).strip()[-500:]}")
             return False
-        
-        # Install security updates only (unattended-upgrades style)
-        result = subprocess.run(
-            ["sudo", "apt-get", "upgrade", "-y", "-qq", 
-             "-o", "Dpkg::Options::=--force-confold",
-             "-o", "Dpkg::Options::=--force-confdef"],
-            capture_output=True,
-            text=True,
-            timeout=1800  # 30 minutes max
-        )
-        
-        if result.returncode != 0:
-            log.warning(f"apt-get upgrade failed: {result.stderr}")
-            return False
-        
+
         log.info("System updates complete")
         return True
-        
+
     except subprocess.TimeoutExpired:
         log.error("System update timed out")
         return False

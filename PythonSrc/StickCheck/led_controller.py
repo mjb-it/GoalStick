@@ -1,12 +1,22 @@
 import serial
 import json
 import logging
+import re
 import threading
+import time
 from pathlib import Path
 from typing import List, Optional
 from dataclasses import dataclass
 
 log = logging.getLogger(__name__)
+
+_HEX_COLOR_RE = re.compile(r"^[0-9A-Fa-f]{6}$")
+_VERSION_RE = re.compile(r"GS:(\d+)")
+# Firmware protocol version that understands "S:RRGGBB" (solid colour)
+SOLID_COLOR_PROTOCOL = 2
+# Firmware that did not answer the version question is asked again after this
+# long: it also stays silent while it is busy with a celebration.
+LEGACY_RECHECK_SECONDS = 300
 
 
 @dataclass
@@ -24,6 +34,10 @@ class LEDController:
         # Several threads (scheduler, status LED, Bluetooth server) share this
         # controller; serialize every access to the port.
         self._lock = threading.RLock()
+        # Protocol version the connected firmware reported; None = not asked
+        # yet on this connection.
+        self._firmware_protocol: Optional[int] = None
+        self._firmware_checked_at = 0.0
         self._load_team_colors(team_colors_path)
     
     def _load_team_colors(self, path: str = None) -> None:
@@ -60,6 +74,7 @@ class LEDController:
                 stopbits=serial.STOPBITS_ONE,
                 timeout=self.config.timeout
             )
+            self._firmware_protocol = None
             log.info(f"Connected to ESP32 on {self.config.serial_port}")
             return True
         except serial.SerialException as e:
@@ -89,29 +104,95 @@ class LEDController:
         return colors
     
     def _send_command(self, command: str, retry: bool = True) -> bool:
-        if not self.is_connected():
-            log.warning("Not connected to ESP32, attempting to connect...")
-            if not self.connect():
+        # One command at a time: the scheduler, the status LED and the
+        # Bluetooth server all write to this port from their own threads.
+        with self._lock:
+            if not self.is_connected():
+                log.warning("Not connected to ESP32, attempting to connect...")
+                if not self._connect_locked():
+                    return False
+
+            try:
+                # Ensure command ends with newline
+                if not command.endswith('\n'):
+                    command += '\n'
+
+                self._serial.write(command.encode('utf-8'))
+                self._serial.flush()
+                log.debug(f"Sent command: {command.strip()}")
+                return True
+            except (serial.SerialException, OSError) as e:
+                log.error(f"Failed to send command: {e}")
+                # Disconnect and retry once on I/O error
+                self.disconnect()
+                if retry:
+                    log.info("Reconnecting and retrying command...")
+                    return self._send_command(command, retry=False)
                 return False
-        
+
+    def _query_firmware_protocol_locked(self, timeout: float = 1.0) -> int:
+        """
+        Ask the firmware which protocol it speaks ("V" -> "GS:<n>").
+        Firmware from before the question existed does not answer: that is
+        protocol 1.
+        """
         try:
-            # Ensure command ends with newline
-            if not command.endswith('\n'):
-                command += '\n'
-            
-            self._serial.write(command.encode('utf-8'))
+            self._serial.reset_input_buffer()
+            self._serial.write(b"V\n")
             self._serial.flush()
-            log.debug(f"Sent command: {command.strip()}")
-            return True
-        except (serial.SerialException, OSError) as e:
-            log.error(f"Failed to send command: {e}")
-            # Disconnect and retry once on I/O error
-            self.disconnect()
-            if retry:
-                log.info("Reconnecting and retrying command...")
-                return self._send_command(command, retry=False)
+            original_timeout = self._serial.timeout
+            self._serial.timeout = timeout
+            try:
+                deadline = time.monotonic() + timeout
+                # The ESP32 prints boot noise on this UART; skip a few lines.
+                for _ in range(4):
+                    raw = self._serial.readline()
+                    match = _VERSION_RE.search(bytes(raw).decode("utf-8", errors="ignore"))
+                    if match:
+                        return int(match.group(1))
+                    if not raw or time.monotonic() >= deadline:
+                        break
+            finally:
+                self._serial.timeout = original_timeout
+        except Exception as e:
+            log.debug(f"Could not read firmware version: {e}")
+        return 1
+
+    def supports_solid(self) -> bool:
+        """True if the firmware has the solid-colour command (asked once per connection)."""
+        with self._lock:
+            if not self.is_connected() and not self._connect_locked():
+                return False
+            now = time.monotonic()
+            stale = (self._firmware_protocol is not None
+                     and self._firmware_protocol < SOLID_COLOR_PROTOCOL
+                     and now - self._firmware_checked_at >= LEGACY_RECHECK_SECONDS)
+            if self._firmware_protocol is None or stale:
+                previous = self._firmware_protocol
+                self._firmware_protocol = self._query_firmware_protocol_locked()
+                self._firmware_checked_at = now
+                if self._firmware_protocol != previous:
+                    log.info(f"ESP32 firmware protocol version {self._firmware_protocol}")
+            return self._firmware_protocol >= SOLID_COLOR_PROTOCOL
+
+    def show_color(self, hex_color: str) -> bool:
+        """
+        Light the whole strip in one colour (status indication). "000000"
+        turns it off.
+
+        Current firmware holds the colour until the next command. Older
+        firmware only has the celebration command, which blinks and chases
+        for about ten seconds; callers pace themselves with supports_solid().
+        """
+        if not isinstance(hex_color, str) or not _HEX_COLOR_RE.match(hex_color):
+            log.warning(f"Ignoring malformed colour: {hex_color!r}")
             return False
-    
+        if hex_color == "000000":
+            return self.idle()
+        with self._lock:
+            prefix = "S" if self.supports_solid() else "C"
+            return self._send_command(f"{prefix}:{hex_color.upper()}")
+
     def celebrate(self, team_abbr: str) -> bool:
         colors = self.get_team_colors(team_abbr)
         if not colors:

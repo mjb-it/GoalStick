@@ -1,0 +1,185 @@
+import sys
+import threading
+from unittest.mock import MagicMock
+
+import pytest
+
+sys.modules['nhlpy'] = MagicMock()
+
+import main
+from StickCheck import SchedulerConfig
+
+
+@pytest.fixture
+def service(monkeypatch):
+    svc = main.Service(SchedulerConfig())
+    svc.clock = 1000.0
+    monkeypatch.setattr(svc, "_now", lambda: svc.clock)
+    svc.service_start_time = svc.clock
+    return svc
+
+
+@pytest.fixture
+def resets(monkeypatch):
+    calls = []
+    monkeypatch.setattr(main, "factory_reset", lambda led_controller=None: calls.append(1) or True)
+    monkeypatch.setattr(main.subprocess, "run", lambda *a, **k: MagicMock(returncode=0))
+    return calls
+
+
+class TestFactoryReset:
+    def test_blocked_shortly_after_start(self, service, resets):
+        service.clock += 5
+        service._on_factory_reset()
+        service._on_factory_reset()
+        assert resets == []
+
+    def test_first_long_hold_only_arms(self, service, resets):
+        service.clock += 120
+        service._on_factory_reset()
+        assert resets == []
+
+    def test_second_long_hold_soon_after_resets(self, service, resets):
+        service.clock += 120
+        service._on_factory_reset()
+        service.clock += 20
+        service._on_factory_reset()
+        assert resets == [1]
+
+    def test_arming_expires(self, service, resets):
+        # A bumped button in October must not leave the stick one long
+        # press away from a wipe in March.
+        service.clock += 120
+        service._on_factory_reset()
+        service.clock += main.FACTORY_RESET_ARM_SECONDS + 1
+        service._on_factory_reset()
+        assert resets == []
+        service.clock += 20
+        service._on_factory_reset()
+        assert resets == [1]
+
+    def test_uptime_guard_ignores_wall_clock_steps(self, monkeypatch, resets):
+        # No RTC: the wall clock jumps forward by months when NTP syncs,
+        # which must not look like 60 s of uptime.
+        monkeypatch.setattr(main.time, "time", lambda: 2_000_000_000.0)
+        svc = main.Service(SchedulerConfig())
+        svc._on_factory_reset()
+        svc._on_factory_reset()
+        assert resets == []
+
+
+class TestWaitForWifiSetup:
+    def make(self, monkeypatch, service, configured):
+        restarts = []
+        monkeypatch.setattr(main.subprocess, "run", lambda cmd, **k: restarts.append(cmd) or MagicMock(returncode=0))
+        monkeypatch.setattr(main, "is_wifi_configured", lambda: configured)
+        monkeypatch.setattr(service, "setup_button_handler", lambda: None)
+        service.status_led = MagicMock()
+        return restarts
+
+    def test_restarts_once_wifi_is_configured(self, monkeypatch, service):
+        restarts = self.make(monkeypatch, service, True)
+        service.wait_for_wifi_setup(poll_seconds=0.01)
+        assert restarts == [["sudo", "systemctl", "restart", "goalstick"]]
+
+    def test_does_not_restart_while_the_app_is_still_connected(self, monkeypatch, service):
+        # The pairing server saves WiFi and then still has to answer the
+        # app; restarting right away cuts that reply off.
+        restarts = self.make(monkeypatch, service, True)
+        service.pairing_in_progress = True
+        thread = threading.Thread(target=service.wait_for_wifi_setup, kwargs={"poll_seconds": 0.01}, daemon=True)
+        thread.start()
+        thread.join(timeout=0.2)
+        assert thread.is_alive() and restarts == []
+        service.pairing_in_progress = False
+        thread.join(timeout=2)
+        assert not thread.is_alive()
+        assert len(restarts) == 1
+
+
+class TestStartupGuard:
+    def test_rollback_restarts_the_interpreter_on_the_old_code(self):
+        execs = []
+        main.guard_startup(check=lambda: "rolled_back", execv=lambda exe, argv: execs.append((exe, argv)))
+        assert execs == [(sys.executable, [sys.executable] + sys.argv)]
+
+    @pytest.mark.parametrize("outcome", ["none", "counting", "rollback_failed"])
+    def test_otherwise_start_normally(self, outcome):
+        execs = []
+        main.guard_startup(check=lambda: outcome, execv=lambda exe, argv: execs.append(1))
+        assert execs == []
+
+    def test_a_broken_guard_never_blocks_startup(self):
+        def check():
+            raise RuntimeError("state file unreadable")
+        main.guard_startup(check=check, execv=lambda exe, argv: pytest.fail("must not exec"))
+
+
+class TestUpdateConfirmation:
+    def test_update_is_confirmed_after_staying_up(self, monkeypatch, service):
+        confirmed = threading.Event()
+        monkeypatch.setattr(main, "mark_update_healthy", confirmed.set)
+        service.confirm_update_after(0.01)
+        assert confirmed.wait(2)
+
+    def test_not_confirmed_if_the_service_stops_first(self, monkeypatch, service):
+        confirmed = threading.Event()
+        monkeypatch.setattr(main, "mark_update_healthy", confirmed.set)
+        service.confirm_update_after(0.2)
+        service.shutdown()
+        assert not confirmed.wait(0.5)
+
+
+class TestHealth:
+    def test_healthy_before_the_scheduler_exists(self, service):
+        assert service.is_healthy() is True
+
+    def test_follows_the_scheduler(self, service):
+        service.scheduler = MagicMock()
+        service.scheduler.is_healthy.return_value = False
+        assert service.is_healthy() is False
+
+    def test_watchdog_is_given_the_health_check(self, service):
+        notifier = MagicMock()
+        service.systemd_watchdog._notifier = notifier
+        service.scheduler = MagicMock()
+        service.scheduler.is_healthy.return_value = False
+        service.systemd_watchdog._tick()
+        notifier.notify.assert_not_called()
+
+
+class TestConfig:
+    def test_live_polling_is_gentle_on_the_nhl_api(self):
+        # 0.5 s polling is 2 requests a second for three hours, each on a
+        # fresh TLS connection; goals do not need that.
+        assert main.build_config().check_interval >= 2.0
+
+    def test_pairing_mode_reports_saved_settings(self, monkeypatch):
+        server = MagicMock()
+        server.start.return_value = True
+        monkeypatch.setattr(main, "BluetoothServer", lambda config, led_controller: server)
+        changed = []
+        main.run_pairing_mode(SchedulerConfig(), led_controller=MagicMock(), on_config_changed=lambda: changed.append(1))
+        callback = server.set_config_callback.call_args[0][0]
+        callback(MagicMock(team_abbr="TOR", wifi_ssid=None))
+        assert changed == [1]
+
+
+class TestRun:
+    def test_install_fixups_are_applied_at_start(self, monkeypatch, service):
+        # A device that auto-updated to this version was updated by the
+        # previous version's code, which knows nothing about new unit
+        # lines or the Bluetooth drop-in. They are applied on the next start.
+        order = []
+        monkeypatch.setattr(main, "apply_install_fixups", lambda: order.append("fixups"))
+        monkeypatch.setattr(main, "StickCheckScheduler", lambda config: MagicMock())
+        monkeypatch.setattr(main, "StatusLED", lambda: MagicMock())
+        monkeypatch.setattr(main, "is_wifi_configured", lambda: True)
+        monkeypatch.setattr(main, "BluetoothCommandServer",
+                            lambda **k: order.append("bluetooth") or MagicMock())
+        monkeypatch.setattr(main, "NetworkWatchdog", lambda **k: MagicMock())
+        monkeypatch.setattr(service, "setup_button_handler", lambda: None)
+        monkeypatch.setattr(service.systemd_watchdog, "start", lambda: None)
+        monkeypatch.setattr(main.time, "sleep", lambda s: None)
+        service.run()
+        assert order == ["fixups", "bluetooth"]

@@ -131,3 +131,30 @@ class TestButtonHandler:
         handler = ButtonHandler(config=config)
         
         assert handler._is_button_pressed() is False
+
+
+class TestHoldTiming:
+    def test_wall_clock_jump_is_not_mistaken_for_a_long_hold(self, monkeypatch):
+        # No RTC: NTP can move the wall clock by days a minute after boot.
+        # A button (or floating pin) that is down at that moment must not
+        # look as if it had been held for days.
+        import threading
+        import time as real_time
+        import StickCheck.button_handler as bh
+
+        jumping = iter(range(0, 10**9, 100000))
+        monkeypatch.setattr(bh.time, "time", lambda: float(next(jumping)))
+
+        handler = ButtonHandler(ButtonConfig(hold_time=30, long_hold_time=60, debounce_time=0.005))
+        monkeypatch.setattr(handler, "_is_button_pressed", lambda: True)
+        fired = []
+        handler.set_on_hold(lambda: fired.append("hold"))
+        handler.set_on_long_hold(lambda: fired.append("long"))
+
+        handler._running = True
+        thread = threading.Thread(target=handler._monitor_loop, daemon=True)
+        thread.start()
+        real_time.sleep(0.1)
+        handler._running = False
+        thread.join(timeout=1)
+        assert fired == []

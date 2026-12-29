@@ -6,17 +6,20 @@ import uuid
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from .system_files import write_system_file
+from .system_files import remove_system_path, write_system_file
 
 log = logging.getLogger(__name__)
 
 WPA_SUPPLICANT_CONF = Path("/etc/wpa_supplicant/wpa_supplicant.conf")
 WPA_SUPPLICANT_CONF_ALT = Path("/etc/wpa_supplicant/wpa_supplicant-wlan0.conf")
 
-# NetworkManager keyfile profile owned by GoalStick. Using one fixed file name
-# means a new configuration simply replaces the previous one.
+# NetworkManager keyfile profiles owned by GoalStick are named
+# goalstick-wifi*.nmconnection. A new configuration is written beside the
+# current one and replaces it only once it has connected.
 NM_CONNECTIONS_DIR = Path("/etc/NetworkManager/system-connections")
-NM_PROFILE_PATH = NM_CONNECTIONS_DIR / "goalstick-wifi.nmconnection"
+NM_PROFILE_PREFIX = "goalstick-wifi"
+# The single fixed name used by earlier versions
+NM_PROFILE_PATH = NM_CONNECTIONS_DIR / f"{NM_PROFILE_PREFIX}.nmconnection"
 
 WIFI_INTERFACE = "wlan0"
 
@@ -178,22 +181,48 @@ def build_nm_keyfile(ssid: str, password: str, conn_uuid: Optional[str] = None) 
     )
 
 
+def _goalstick_profiles() -> List[Path]:
+    """Every NetworkManager profile file GoalStick has written."""
+    try:
+        return sorted(NM_CONNECTIONS_DIR.glob(f"{NM_PROFILE_PREFIX}*.nmconnection"))
+    except OSError as e:
+        log.debug(f"Could not list NetworkManager profiles: {e}")
+        return []
+
+
+def _nmcli(*args: str, timeout: int = 15) -> Optional[subprocess.CompletedProcess]:
+    try:
+        return subprocess.run(["sudo", "nmcli", *args], capture_output=True, text=True, timeout=timeout)
+    except Exception as e:
+        log.debug(f"nmcli {' '.join(args)} failed: {e}")
+        return None
+
+
 def _configure_with_nmcli(ssid: str, password: str) -> bool:
     """
     Configure WiFi using a NetworkManager keyfile profile.
 
     The profile is written with mode 0600 directly into
     /etc/NetworkManager/system-connections, so the PSK never appears in a
-    process listing. If activation fails the profile is removed again so the
-    device stays in the "WiFi not configured" state and the user can retry.
+    process listing.
+
+    The new profile goes into its own file next to any existing one and is
+    activated first. Only when it connects is the previous profile removed;
+    if it does not (wrong password, network out of range) the new file is
+    removed instead and the previous network is left exactly as it was. On
+    a device with no previous profile that leaves it in the "WiFi not
+    configured" state so the user can retry.
     """
     conn_uuid = str(uuid.uuid4())
     content = build_nm_keyfile(ssid, password, conn_uuid)
+    previous = _goalstick_profiles()
+    new_path = NM_CONNECTIONS_DIR / f"{NM_PROFILE_PREFIX}-{conn_uuid[:8]}.nmconnection"
 
-    if not write_system_file(NM_PROFILE_PATH, content, mode=0o600):
+    if not write_system_file(new_path, content, mode=0o600):
         log.error("Failed to write NetworkManager profile")
         return False
 
+    activated = False
     try:
         result = subprocess.run(
             ["sudo", "nmcli", "connection", "reload"],
@@ -207,26 +236,37 @@ def _configure_with_nmcli(ssid: str, password: str) -> bool:
             capture_output=True, text=True, timeout=60,
         )
         if result.returncode == 0:
-            log.info(f"WiFi configured successfully using NetworkManager: {ssid}")
-            return True
-
-        log.warning(f"NetworkManager could not activate '{ssid}': {result.stderr.strip()}")
+            activated = True
+        else:
+            log.warning(f"NetworkManager could not activate '{ssid}': {result.stderr.strip()}")
     except subprocess.TimeoutExpired:
         log.warning("nmcli timed out while activating the connection")
+    except Exception as e:
+        log.warning(f"Could not activate '{ssid}': {e}")
 
-    _remove_nm_profile(conn_uuid)
+    if activated:
+        for old in previous:
+            if old != new_path and not remove_system_path(old):
+                log.warning(f"Could not remove previous WiFi profile {old}")
+        if previous:
+            _nmcli("connection", "reload")
+        log.info(f"WiFi configured successfully using NetworkManager: {ssid}")
+        return True
+
+    _remove_nm_profile(conn_uuid, new_path)
+    if previous:
+        log.info("Keeping the previous WiFi configuration")
+        _nmcli("device", "connect", WIFI_INTERFACE, timeout=45)
     return False
 
 
-def _remove_nm_profile(conn_uuid: str) -> None:
-    """Remove the GoalStick-managed profile after a failed activation."""
-    try:
-        subprocess.run(
-            ["sudo", "nmcli", "connection", "delete", "uuid", conn_uuid],
-            capture_output=True, text=True, timeout=15,
-        )
-    except Exception as e:
-        log.debug(f"Could not delete failed NM profile: {e}")
+def _remove_nm_profile(conn_uuid: str, path: Optional[Path] = None) -> None:
+    """Remove a GoalStick-managed profile after a failed activation."""
+    _nmcli("connection", "delete", "uuid", conn_uuid)
+    if path is not None:
+        # In case NetworkManager never loaded it and so did not delete the file
+        remove_system_path(path)
+        _nmcli("connection", "reload")
 
 
 # ---------------------------------------------------------------------------

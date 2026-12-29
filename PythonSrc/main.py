@@ -1,5 +1,6 @@
 import logging
 import logging.handlers
+import os
 import signal
 import subprocess
 import sys
@@ -7,6 +8,30 @@ import threading
 import time
 import argparse
 from pathlib import Path
+from typing import Callable, Optional
+
+import update_guard  # standard library only: must load even when StickCheck cannot
+
+
+def guard_startup(check=update_guard.check_and_rollback, execv=os.execv) -> None:
+    """
+    Undo an auto-update that keeps the service from staying up, before any
+    of the updated code is imported. The unit's ExecStartPre does the same;
+    this covers devices whose installed unit predates that line.
+    """
+    try:
+        outcome = check()
+    except Exception as e:  # never let the safety net block a start
+        print(f"update guard failed: {e}", file=sys.stderr, flush=True)
+        return
+    if outcome == "rolled_back":
+        # This process already loaded the new main.py: start over on the old one.
+        execv(sys.executable, [sys.executable] + sys.argv)
+
+
+if __name__ == "__main__":
+    guard_startup()
+
 from StickCheck import (
     StickCheckScheduler,
     SchedulerConfig,
@@ -25,10 +50,19 @@ from StickCheck import (
     SystemdWatchdog,
     is_wifi_configured
 )
+from StickCheck.auto_update import apply_install_fixups, mark_update_healthy
 
 # Factory reset is ignored for this long after start so a stuck button or a
 # floating GPIO pin during boot cannot wipe the device.
 FACTORY_RESET_MIN_UPTIME = 60
+# The first long hold arms factory reset; the second must follow within this
+# long or the arming lapses.
+FACTORY_RESET_ARM_SECONDS = 60
+# An auto-update is confirmed good once the service has stayed up this long
+# (until then update_guard counts starts and rolls back after a few).
+UPDATE_CONFIRM_SECONDS = 300
+# Seconds between score checks during a live game
+LIVE_POLL_SECONDS = 2.0
 
 
 def setup_logging():
@@ -81,13 +115,42 @@ class Service:
         self.network_watchdog = None
         self.status_led = None
         self.bt_command_server = None
-        self.systemd_watchdog = SystemdWatchdog()
+        # The watchdog is fed only while is_healthy() holds, so a hung
+        # scheduler gets the service restarted.
+        self.systemd_watchdog = SystemdWatchdog(health_check=self.is_healthy)
         self.pairing_in_progress = False
-        self.factory_reset_enabled = False
-        self.service_start_time = time.time()
+        self._factory_reset_armed_at: Optional[float] = None
+        self.service_start_time = self._now()
         self._stop_event = threading.Event()
         self._shutdown_lock = threading.Lock()
         self._shut_down = False
+
+    def _now(self) -> float:
+        # Monotonic: this device has no RTC, so the wall clock jumps when
+        # NTP first syncs.
+        return time.monotonic()
+
+    def is_healthy(self) -> bool:
+        scheduler = self.scheduler
+        return scheduler.is_healthy() if scheduler else True
+
+    def confirm_update_after(self, seconds: float = UPDATE_CONFIRM_SECONDS) -> None:
+        """Once we have stayed up for `seconds`, tell update_guard the running code is good."""
+        def confirm():
+            if self._stop_event.wait(seconds):
+                return
+            if not self.is_healthy():
+                return
+            try:
+                mark_update_healthy()
+            except Exception as e:
+                log.warning(f"Could not confirm update: {e}")
+
+        threading.Thread(target=confirm, daemon=True, name="UpdateConfirm").start()
+
+    def _config_changed(self) -> None:
+        if self.scheduler:
+            self.scheduler.notify_config_changed()
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -142,7 +205,9 @@ class Service:
             # Let the socket close and any in-flight status LED pattern finish
             time.sleep(1)
 
-            run_pairing_mode(self.config, led_controller=self.scheduler.led_controller if self.scheduler else None)
+            run_pairing_mode(self.config,
+                             led_controller=self.scheduler.led_controller if self.scheduler else None,
+                             on_config_changed=self._config_changed)
         except Exception:
             log.exception("Pairing mode failed")
         finally:
@@ -157,17 +222,20 @@ class Service:
                 self.bt_command_server.start()
 
     def _on_factory_reset(self) -> None:
-        elapsed_since_start = time.time() - self.service_start_time
+        now = self._now()
+        elapsed_since_start = now - self.service_start_time
         if elapsed_since_start < FACTORY_RESET_MIN_UPTIME:
             log.warning(f"Factory reset blocked - service started only {elapsed_since_start:.1f}s ago "
                         f"(minimum {FACTORY_RESET_MIN_UPTIME}s required)")
             return
 
-        if not self.factory_reset_enabled:
-            log.warning("Factory reset triggered but not yet enabled - enabling now")
-            log.warning("Release button and hold again for 10s to confirm factory reset")
-            self.factory_reset_enabled = True
+        armed_at = self._factory_reset_armed_at
+        if armed_at is None or now - armed_at > FACTORY_RESET_ARM_SECONDS:
+            log.warning("Factory reset armed")
+            log.warning(f"Release the button and hold it again within {FACTORY_RESET_ARM_SECONDS}s to confirm")
+            self._factory_reset_armed_at = now
             return
+        self._factory_reset_armed_at = None
 
         log.warning("Button held (10s) - initiating FACTORY RESET...")
         led = self.scheduler.led_controller if self.scheduler else None
@@ -217,21 +285,24 @@ class Service:
     # Modes
     # ------------------------------------------------------------------
 
-    def wait_for_wifi_setup(self) -> None:
+    def wait_for_wifi_setup(self, poll_seconds: float = 5) -> None:
         """No WiFi configured: blink magenta and wait for pairing to configure it."""
         log.warning("WiFi not configured - waiting for Bluetooth setup")
         self.status_led.set_state(DeviceState.NO_WIFI_CONFIG)
         self.systemd_watchdog.set_status("Waiting for WiFi configuration")
         self.setup_button_handler()
 
-        while not self._stop_event.wait(5):
-            if is_wifi_configured():
+        while not self._stop_event.wait(poll_seconds):
+            # While the app is still connected the pairing server owes it a
+            # reply; restart only once pairing mode has finished.
+            if is_wifi_configured() and not self.pairing_in_progress:
                 log.info("WiFi now configured - restarting service to apply")
                 subprocess.run(["sudo", "systemctl", "restart", "goalstick"], capture_output=True)
                 return
 
     def run(self) -> None:
         self.systemd_watchdog.start()
+        self.confirm_update_after()
         self.scheduler = StickCheckScheduler(self.config)
 
         self.status_led = StatusLED()
@@ -246,10 +317,14 @@ class Service:
             self.scheduler.set_status_led(self.status_led)
             self.setup_button_handler()
 
+            # Before Bluetooth starts: this may restart bluetoothd
+            apply_install_fixups()
+
             # Background Bluetooth command server for app communication
             self.bt_command_server = BluetoothCommandServer(
                 led_controller=self.scheduler.led_controller,
-                config_store=self.scheduler.config_store
+                config_store=self.scheduler.config_store,
+                on_config_changed=self._config_changed,
             )
             self.bt_command_server.start()
             log.info("Background Bluetooth command server started")
@@ -269,9 +344,9 @@ class Service:
             if self.scheduler.led_controller and self.scheduler.led_controller.is_connected():
                 try:
                     log.info("Boot sequence complete - flashing yellow indicator")
-                    self.scheduler.led_controller._send_command("C:AAAA00")
+                    self.scheduler.led_controller.show_color("AAAA00")
                     time.sleep(2)
-                    self.scheduler.led_controller._send_command("I")
+                    self.scheduler.led_controller.idle()
                 except Exception as e:
                     log.warning(f"Could not send boot complete LED indicator: {e}")
 
@@ -284,7 +359,8 @@ class Service:
             self.shutdown()
 
 
-def run_pairing_mode(config: SchedulerConfig, led_controller=None) -> bool:
+def run_pairing_mode(config: SchedulerConfig, led_controller=None,
+                     on_config_changed: Optional[Callable[[], None]] = None) -> bool:
     log.info("Entering Bluetooth pairing mode...")
 
     if led_controller is None:
@@ -307,6 +383,8 @@ def run_pairing_mode(config: SchedulerConfig, led_controller=None) -> bool:
         # The server has already validated and saved team/delay/WiFi.
         log.info(f"Received configuration - Team: {received_config.team_abbr}"
                  + (f", WiFi SSID: {received_config.wifi_ssid}" if received_config.wifi_ssid else ""))
+        if on_config_changed:
+            on_config_changed()
 
     server.set_config_callback(on_config_received)
 
@@ -319,6 +397,13 @@ def run_pairing_mode(config: SchedulerConfig, led_controller=None) -> bool:
     return False
 
 
+def build_config() -> SchedulerConfig:
+    return SchedulerConfig(
+        check_interval=LIVE_POLL_SECONDS,
+        daily_check_hour=8,  # Check for games at 8 AM daily
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description="GoalStick - NHL Goal Light Controller")
     parser.add_argument("--pair", action="store_true", help="Enter Bluetooth pairing mode")
@@ -326,10 +411,7 @@ def main():
     parser.add_argument("--show-team", action="store_true", help="Show currently configured team")
     args = parser.parse_args()
 
-    config = SchedulerConfig(
-        check_interval=0.5,  # Check every 0.5 seconds during live games
-        daily_check_hour=8,  # Check for games at 8 AM daily
-    )
+    config = build_config()
 
     if args.show_team:
         print(f"Currently configured team: {ConfigStore().get_team()}")

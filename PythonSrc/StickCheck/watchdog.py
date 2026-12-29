@@ -5,13 +5,14 @@ The service unit sets WatchdogSec=60, so systemd kills and restarts the
 process if it does not send WATCHDOG=1 at least that often. This helper owns
 a background thread that pings every `interval` seconds for the whole life of
 the process, regardless of which mode (normal, no-WiFi wait, pairing) the
-main thread is in.
+main thread is in. Given a health check, it pings only while that check
+passes, so a main loop that has hung is restarted too.
 """
 
 import logging
 import threading
 import time
-from typing import Optional
+from typing import Callable, Optional
 
 log = logging.getLogger(__name__)
 
@@ -25,8 +26,13 @@ except ImportError:  # pragma: no cover - depends on environment
 
 
 class SystemdWatchdog:
-    def __init__(self, interval: float = 20.0):
+    def __init__(self, interval: float = 20.0, health_check: Optional[Callable[[], bool]] = None):
         self.interval = interval
+        # While this returns False the watchdog is not fed, so systemd
+        # restarts the service once WatchdogSec runs out. Without it the
+        # ping only proves that this thread is alive.
+        self._health_check = health_check
+        self._reported_unhealthy = False
         self._notifier = sdnotify.SystemdNotifier() if WATCHDOG_AVAILABLE else None
         self._thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
@@ -40,9 +46,30 @@ class SystemdWatchdog:
         except Exception as e:  # never let a notify failure take the service down
             log.debug(f"sd_notify failed: {e}")
 
+    def set_health_check(self, health_check: Optional[Callable[[], bool]]) -> None:
+        self._health_check = health_check
+
+    def _is_healthy(self) -> bool:
+        check = self._health_check
+        if check is None:
+            return True
+        try:
+            return bool(check())
+        except Exception as e:  # a bug in the check must not restart the service
+            log.warning(f"Watchdog health check failed to run: {e}")
+            return True
+
+    def _tick(self) -> None:
+        if self._is_healthy():
+            self._reported_unhealthy = False
+            self._notify("WATCHDOG=1")
+        elif not self._reported_unhealthy:
+            self._reported_unhealthy = True
+            log.error("Service is not making progress - withholding the watchdog ping so systemd restarts it")
+
     def _loop(self) -> None:
         while not self._stop_event.is_set():
-            self._notify("WATCHDOG=1")
+            self._tick()
             self._stop_event.wait(self.interval)
 
     def start(self) -> None:

@@ -478,3 +478,280 @@ class TestClearPairedDevices:
         assert bluetooth_server.clear_paired_devices() is False
 
         assert removed(bluetoothctl) == []
+
+
+# ---------------------------------------------------------------------------
+# Robustness: hostile input and listener recovery
+# ---------------------------------------------------------------------------
+
+class TestFramerHostileInput:
+    @pytest.mark.parametrize("payload", [b"[" * 3000, b"[" * 1500 + b"\n", b'{"a":' * 3000],
+                             ids=["arrays", "arrays-newline", "objects"])
+    def test_deep_nesting_is_a_framing_error(self, payload):
+        # The JSON decoder raises RecursionError here; it must not escape as
+        # anything other than "drop this client".
+        f = MessageFramer(max_message_bytes=1 << 20)
+        with pytest.raises(FramingError):
+            f.feed(payload)
+
+
+class TestServeClient:
+    def test_unexpected_error_drops_the_client_not_the_server(self, handler, monkeypatch):
+        def explode(self, chunk):
+            raise RuntimeError("bug in framing")
+        monkeypatch.setattr(MessageFramer, "feed", explode)
+        client = FakeClientSocket([b'{"type":"ping"}\n'])
+        bluetooth_server._serve_client(client, handler, 5, lambda: True)  # must not raise
+
+    def test_deeply_nested_message_gets_an_error_reply(self, handler):
+        client = FakeClientSocket([b"[" * 1024, b"[" * 1024])
+        bluetooth_server._serve_client(client, handler, 5, lambda: True)
+        assert json.loads(client.sent)["status"] == "error"
+
+
+class TestCommandHandlerRobustness:
+    def test_first_test_goal_allowed_right_after_boot(self, handler, led, monkeypatch):
+        # time.monotonic() counts from boot; the rate limit must not refuse
+        # the first request just because the clock reads under 3 seconds.
+        monkeypatch.setattr(bluetooth_server.time, "monotonic", lambda: 0.5)
+        assert handler.handle({"type": "test_goal"})["status"] == "ok"
+
+    def test_rejected_wifi_leaves_team_and_delay_untouched(self, store, led):
+        store.set_team("WSH")
+        h = CommandHandler(led_controller=led, config_store=store, allow_wifi=True)
+        resp = h.handle({"type": "config", "team_abbr": "TOR", "celebration_delay_seconds": 9,
+                         "wifi_ssid": "Home", "wifi_password": "short"})
+        assert resp["status"] == "error"
+        assert store.get_team() == "WSH"
+        assert store.get_celebration_delay() == 0
+
+    def test_wifi_refused_outside_pairing_leaves_team_untouched(self, handler, store):
+        store.set_team("WSH")
+        resp = handler.handle({"type": "config", "team_abbr": "TOR",
+                               "wifi_ssid": "Home", "wifi_password": "longenough"})
+        assert resp["status"] == "error"
+        assert store.get_team() == "WSH"
+
+
+class BlockingClientSocket:
+    """A connected client that says nothing until the server hangs up on it."""
+
+    def __init__(self):
+        import threading
+        self.closed = threading.Event()
+        self.reading = threading.Event()
+        self.sent = b""
+
+    def settimeout(self, _timeout):
+        pass
+
+    def recv(self, _n):
+        self.reading.set()
+        if not self.closed.wait(10):
+            raise socket.timeout()
+        raise OSError("socket closed")
+
+    def sendall(self, data):
+        self.sent += data
+
+    def shutdown(self, _how):
+        self.closed.set()
+
+    def close(self):
+        self.closed.set()
+
+
+class ScriptedServerSocket:
+    """Listening socket that hands out the given clients (or raises the given errors) in order."""
+
+    def __init__(self, script=()):
+        self.script = list(script)
+        self.closed = False
+
+    def accept(self):
+        if self.closed:
+            raise OSError("closed")
+        if not self.script:
+            import time as _time
+            _time.sleep(0.01)
+            raise socket.timeout()
+        item = self.script.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item, ("AA:BB:CC:DD:EE:FF", 1)
+
+    def close(self):
+        self.closed = True
+
+
+def wait_for(predicate, timeout=3.0):
+    import time as _time
+    deadline = _time.monotonic() + timeout
+    while _time.monotonic() < deadline:
+        if predicate():
+            return True
+        _time.sleep(0.01)
+    return False
+
+
+@pytest.fixture
+def background_env(monkeypatch, store, led):
+    """Stub the adapter and sockets so BluetoothCommandServer can run on any machine."""
+    from StickCheck.bluetooth_server import BluetoothCommandServer
+    monkeypatch.setattr(bluetooth_server, "_ensure_adapter_up", lambda attempts=3: True)
+    monkeypatch.setattr(bluetooth_server, "_set_scan_mode", lambda discoverable: None)
+    monkeypatch.setattr(bluetooth_server, "_register_sdp_service", lambda channel: None)
+    monkeypatch.setattr(BluetoothCommandServer, "RESTART_BACKOFF_SECONDS", 0.01)
+    monkeypatch.setattr(BluetoothCommandServer, "BIND_RETRY_SECONDS", 0.01)
+    monkeypatch.setattr(CommandHandler, "_get_ip_address", staticmethod(lambda: "10.0.0.5"))
+    servers = []
+
+    def make(*listeners, **kwargs):
+        queue = list(listeners)
+        made = []
+
+        def create(channel, accept_timeout):
+            if not queue:
+                raise OSError("no adapter")
+            sock = queue.pop(0)
+            if isinstance(sock, Exception):
+                raise sock
+            made.append(sock)
+            return sock
+
+        monkeypatch.setattr(bluetooth_server, "_create_server_socket", create)
+        server = BluetoothCommandServer(led_controller=led, config_store=store, **kwargs)
+        server.made = made
+        servers.append(server)
+        return server
+
+    yield make
+    for server in servers:
+        server.stop()
+
+
+class TestBackgroundServer:
+    def test_serves_a_client(self, background_env):
+        client = FakeClientSocket([b'{"type":"ping"}\n'])
+        server = background_env(ScriptedServerSocket([client]))
+        server.start()
+        assert wait_for(lambda: b"pong" in client.sent)
+
+    def test_listener_is_rebuilt_after_an_accept_error(self, background_env):
+        # e.g. bluetoothd restarted underneath us (a bluez upgrade does this).
+        client = FakeClientSocket([b'{"type":"ping"}\n'])
+        server = background_env(ScriptedServerSocket([OSError("adapter went away")]),
+                                ScriptedServerSocket([client]))
+        server.start()
+        assert wait_for(lambda: b"pong" in client.sent)
+        assert server.is_running()
+
+    def test_keeps_serving_after_a_hostile_client(self, background_env):
+        hostile = FakeClientSocket([b"[" * 1024, b"[" * 1024])
+        friendly = FakeClientSocket([b'{"type":"ping"}\n'])
+        server = background_env(ScriptedServerSocket([hostile, friendly]))
+        server.start()
+        assert wait_for(lambda: b"pong" in friendly.sent)
+
+    def test_keeps_trying_when_the_adapter_is_not_ready(self, background_env):
+        client = FakeClientSocket([b'{"type":"ping"}\n'])
+        server = background_env(RuntimeError("no adapter address"), ScriptedServerSocket([client]))
+        server.start()
+        assert wait_for(lambda: b"pong" in client.sent)
+
+    def test_stop_hangs_up_on_a_connected_client(self, background_env):
+        # Pairing mode needs the channel now, not after the idle timeout.
+        import time as _time
+        client = BlockingClientSocket()
+        server = background_env(ScriptedServerSocket([client]))
+        server.start()
+        assert client.reading.wait(3)
+        started = _time.monotonic()
+        server.stop()
+        assert _time.monotonic() - started < 2
+        assert client.closed.is_set()
+        assert not server.is_running()
+
+    def test_can_be_started_again_after_stop(self, background_env):
+        first = FakeClientSocket([b'{"type":"ping"}\n'])
+        second = FakeClientSocket([b'{"type":"ping"}\n'])
+        server = background_env(ScriptedServerSocket([first]), ScriptedServerSocket([second]))
+        server.start()
+        assert wait_for(lambda: b"pong" in first.sent)
+        server.stop()
+        server.start()
+        assert wait_for(lambda: b"pong" in second.sent)
+        assert server.is_running()
+
+    def test_saved_config_is_announced(self, background_env, store):
+        changed = []
+        client = FakeClientSocket([b'{"type":"config","team_abbr":"TOR"}\n'])
+        server = background_env(ScriptedServerSocket([client]), on_config_changed=lambda: changed.append(1))
+        server.start()
+        assert wait_for(lambda: changed == [1])
+        assert store.get_team() == "TOR"
+
+
+class TestAdapterUpkeep:
+    def test_sdp_record_is_not_added_twice(self, monkeypatch):
+        cmds = []
+
+        def run(cmd, timeout=10, input=None):
+            cmds.append(cmd)
+            if "browse" in cmd:
+                return True, 'Service Name: Serial Port\n  "RFCOMM" (0x0003)\n    Channel: 1\n'
+            return True, ""
+
+        monkeypatch.setattr(bluetooth_server, "_run_command", run)
+        bluetooth_server._register_sdp_service(1)
+        assert not any("add" in c for c in cmds)
+
+    def test_sdp_record_added_when_missing(self, monkeypatch):
+        cmds = []
+
+        def run(cmd, timeout=10, input=None):
+            cmds.append(cmd)
+            return True, ""
+
+        monkeypatch.setattr(bluetooth_server, "_run_command", run)
+        bluetooth_server._register_sdp_service(1)
+        assert any("add" in c for c in cmds)
+
+    @pytest.mark.parametrize("status,healthy", [
+        ("hci0: UP RUNNING PSCAN ISCAN", True),
+        ("hci0: UP RUNNING PSCAN", False),     # discoverable was lost
+        ("hci0: UP RUNNING", False),           # not even connectable
+        ("hci0: DOWN", False),
+    ])
+    def test_adapter_state_check(self, monkeypatch, status, healthy):
+        monkeypatch.setattr(bluetooth_server, "_run_command", lambda cmd, timeout=10, input=None: (True, status))
+        assert bluetooth_server._adapter_ready(discoverable=True) is healthy
+
+    def test_connectable_only_does_not_need_iscan(self, monkeypatch):
+        monkeypatch.setattr(bluetooth_server, "_run_command",
+                            lambda cmd, timeout=10, input=None: (True, "hci0: UP RUNNING PSCAN"))
+        assert bluetooth_server._adapter_ready(discoverable=False) is True
+
+
+class TestDiscoverability:
+    """BlueZ turns discoverable mode off again after DiscoverableTimeout: 180 s unless told otherwise."""
+
+    def commands(self, monkeypatch, discoverable):
+        cmds = []
+        monkeypatch.setattr(bluetooth_server, "_run_command",
+                            lambda cmd, timeout=10, input=None: cmds.append(cmd) or (True, ""))
+        bluetooth_server._set_scan_mode(discoverable=discoverable)
+        return cmds
+
+    def test_stick_stays_discoverable_for_as_long_as_the_server_runs(self, monkeypatch):
+        # Otherwise a phone that has never connected (or was told to forget
+        # the stick) can only find it during the first 3 minutes after start.
+        cmds = self.commands(monkeypatch, True)
+        timeout = ["bluetoothctl", "discoverable-timeout", "0"]
+        assert timeout in cmds
+        assert cmds.index(timeout) < cmds.index(["bluetoothctl", "discoverable", "on"])
+
+    def test_turning_discoverable_off_does_not_touch_the_timeout(self, monkeypatch):
+        cmds = self.commands(monkeypatch, False)
+        assert not any("discoverable-timeout" in c for c in cmds)
+        assert ["bluetoothctl", "discoverable", "off"] in cmds

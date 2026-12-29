@@ -176,3 +176,101 @@ class TestLEDController:
             assert controller.is_connected() is True
         
         mock_instance.close.assert_called_once()
+
+
+class TestStatusColour:
+    def connected(self, mock_serial, colors, version_reply):
+        port = MagicMock()
+        port.readline.return_value = version_reply
+        mock_serial.return_value = port
+        controller = LEDController(team_colors_path=str(colors))
+        controller.connect()
+        return controller, port
+
+    @patch('StickCheck.led_controller.serial.Serial')
+    def test_new_firmware_gets_the_solid_command(self, mock_serial, sample_team_colors):
+        controller, port = self.connected(mock_serial, sample_team_colors, b"GS:2\n")
+        assert controller.supports_solid() is True
+        assert controller.show_color("FF0000") is True
+        port.write.assert_called_with(b"S:FF0000\n")
+
+    @patch('StickCheck.led_controller.serial.Serial')
+    def test_old_firmware_falls_back_to_the_celebration_command(self, mock_serial, sample_team_colors):
+        # Old firmware ignores "V" and would ignore "S:" too.
+        controller, port = self.connected(mock_serial, sample_team_colors, b"")
+        assert controller.supports_solid() is False
+        assert controller.show_color("FF0000") is True
+        port.write.assert_called_with(b"C:FF0000\n")
+
+    @patch('StickCheck.led_controller.serial.Serial')
+    def test_firmware_is_asked_once_per_connection(self, mock_serial, sample_team_colors):
+        controller, port = self.connected(mock_serial, sample_team_colors, b"GS:2\n")
+        controller.supports_solid()
+        controller.supports_solid()
+        assert port.write.call_args_list.count(((b"V\n",),)) == 1
+        controller.disconnect()
+        port.is_open = False
+        controller.connect()
+        controller.supports_solid()
+        assert port.write.call_args_list.count(((b"V\n",),)) == 2
+
+    @patch('StickCheck.led_controller.serial.Serial')
+    def test_a_missed_reply_is_asked_again_later(self, mock_serial, sample_team_colors, monkeypatch):
+        # The firmware cannot answer while it is in the middle of a
+        # celebration; one missed reply must not label it "old" for good.
+        import StickCheck.led_controller as lc
+        clock = [100.0]
+        monkeypatch.setattr(lc.time, "monotonic", lambda: clock[0])
+        controller, port = self.connected(mock_serial, sample_team_colors, b"")
+        assert controller.supports_solid() is False
+        port.readline.return_value = b"GS:2\n"
+        assert controller.supports_solid() is False      # not asked again straight away
+        clock[0] += lc.LEGACY_RECHECK_SECONDS + 1
+        assert controller.supports_solid() is True
+
+    @patch('StickCheck.led_controller.serial.Serial')
+    def test_boot_noise_before_the_version_reply_is_skipped(self, mock_serial, sample_team_colors):
+        controller, port = self.connected(mock_serial, sample_team_colors, b"")
+        port.readline.side_effect = [b"ESP-ROM:esp32c3\xff\n", b"GS:2\n"]
+        assert controller.supports_solid() is True
+
+    @patch('StickCheck.led_controller.serial.Serial')
+    def test_black_is_idle(self, mock_serial, sample_team_colors):
+        controller, port = self.connected(mock_serial, sample_team_colors, b"GS:2\n")
+        controller.show_color("000000")
+        port.write.assert_called_with(b"I\n")
+
+    def test_rejects_a_malformed_colour(self, sample_team_colors):
+        controller = LEDController(team_colors_path=str(sample_team_colors))
+        assert controller.show_color("red") is False
+
+
+class TestConcurrency:
+    @patch('StickCheck.led_controller.serial.Serial')
+    def test_commands_from_several_threads_never_interleave(self, mock_serial, sample_team_colors):
+        import threading
+        import time
+
+        active = []
+        overlaps = []
+
+        def slow_write(data):
+            active.append(1)
+            if len(active) > 1:
+                overlaps.append(data)
+            time.sleep(0.002)
+            active.pop()
+
+        port = MagicMock()
+        port.write.side_effect = slow_write
+        mock_serial.return_value = port
+        controller = LEDController(team_colors_path=str(sample_team_colors))
+        controller.connect()
+
+        threads = [threading.Thread(target=lambda: [controller._send_command("I") for _ in range(20)])
+                   for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert overlaps == []

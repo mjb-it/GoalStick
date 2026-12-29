@@ -8,10 +8,13 @@ authors = [
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [
-    "nhl-api-py>=3.0.0",
-    "python-dateutil",
-    "pyserial",
-    "sdnotify",
+    # Upper bounds: devices update themselves unattended with
+    # "pip install -e", so a new major version of a dependency must not be
+    # able to arrive on its own.
+    "nhl-api-py>=3.0.0,<4",
+    "python-dateutil>=2.8,<4",
+    "pyserial>=3.5,<4",
+    "sdnotify>=0.3,<1",
 ]
 
 [project.optional-dependencies]

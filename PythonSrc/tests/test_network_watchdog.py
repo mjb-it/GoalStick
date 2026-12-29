@@ -72,6 +72,21 @@ class TestEscalation:
         assert wd.actions == ["restart", "restart"]
 
 
+class TestMaintenance:
+    def test_reboot_waits_for_maintenance_to_finish(self, wd, monkeypatch):
+        # Rebooting halfway through dpkg or pip leaves the system broken.
+        from StickCheck import maintenance
+        reboots = []
+        monkeypatch.setattr(wd, "_reboot_system", lambda: reboots.append(1) or True)
+        fail(wd)
+        with maintenance.in_maintenance("apt upgrade"):
+            for _ in range(6):
+                wd._tick()
+            assert reboots == []
+        wd._tick()
+        assert reboots == [1]
+
+
 class TestRebootBudget:
     def test_reboot_count_persisted_and_capped(self, wd, monkeypatch):
         issued = []

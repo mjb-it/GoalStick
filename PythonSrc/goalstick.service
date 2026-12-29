@@ -2,8 +2,10 @@
 Description=GoalStick NHL Goal Light Service
 After=network-online.target bluetooth.target
 Wants=network-online.target bluetooth.target
-StartLimitIntervalSec=300
-StartLimitBurst=5
+# Never give up restarting. With a start limit, five quick failures (a bad
+# day for the SD card, a bug in an update) left the unit "failed" until
+# someone logged in. update_guard below is what deals with a bad update.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -12,6 +14,13 @@ User=root
 Group=root
 WorkingDirectory=__INSTALL_DIR__/PythonSrc
 Environment=PATH=__INSTALL_DIR__/.venv/bin:/usr/local/bin:/usr/bin:/bin
+# Rolls back an auto-update that keeps the service from staying up. Uses the
+# system Python and only the standard library so it still runs when the
+# virtualenv or the application code is what broke. "-" = never blocks a start.
+ExecStartPre=-/usr/bin/python3 __INSTALL_DIR__/PythonSrc/update_guard.py
+# Room for the guard to reinstall dependencies after a rollback (the default
+# of 90s is less than pip can need on a Pi Zero).
+TimeoutStartSec=600
 ExecStart=__INSTALL_DIR__/.venv/bin/python main.py
 
 # Restart policy - always restart on failure
@@ -20,7 +29,8 @@ RestartSec=10
 
 # Watchdog - systemd will kill and restart if no ping within 60s.
 # main.py starts the watchdog thread before anything else so every mode
-# (normal, waiting for WiFi, pairing) keeps pinging.
+# (normal, waiting for WiFi, pairing) keeps pinging. The thread stops
+# pinging when the scheduler loop has been silent for several minutes.
 WatchdogSec=60
 TimeoutStopSec=20
 
