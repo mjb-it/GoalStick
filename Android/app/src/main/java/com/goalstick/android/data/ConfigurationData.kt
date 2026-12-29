@@ -7,11 +7,47 @@ data class ConfigurationData(
     val celebrationDelaySeconds: Int = 0
 )
 
+/** What a stick reports about itself in answer to `get_config`. */
 data class GoalStickConfig(
     val teamAbbr: String?,
     val celebrationDelaySeconds: Int,
-    val ipAddress: String? = null
-)
+    val ipAddress: String? = null,
+    /** The name the stick gives itself, when it says. */
+    val name: String? = null,
+    /** Null when the stick's software is too old to say. */
+    val wifiConfigured: Boolean? = null,
+    val wifiSsid: String? = null,
+    /** Null when the stick's software is too old to say. */
+    val wifiChangeAllowed: Boolean? = null
+) {
+    /** The stick has no network at all: nothing else is worth doing first. */
+    val needsWifiSetup: Boolean get() = wifiConfigured == false
+
+    /**
+     * The stick will refuse a WiFi change until its button has been held.
+     * A stick too old to say is simply tried: it refuses by itself.
+     */
+    val wifiNeedsButton: Boolean get() = wifiChangeAllowed == false
+
+    companion object {
+        fun fromJson(json: org.json.JSONObject): GoalStickConfig {
+            // optString() turns a JSON null into the text "null".
+            fun text(key: String): String? =
+                if (json.isNull(key)) null else json.optString(key).takeIf { it.isNotBlank() }
+            fun flag(key: String): Boolean? =
+                if (json.isNull(key)) null else json.optBoolean(key)
+            return GoalStickConfig(
+                teamAbbr = text("team_abbr"),
+                celebrationDelaySeconds = json.optInt("celebration_delay_seconds", 0),
+                ipAddress = text("ip_address"),
+                name = text("name"),
+                wifiConfigured = flag("wifi_configured"),
+                wifiSsid = text("wifi_ssid"),
+                wifiChangeAllowed = flag("wifi_change_allowed")
+            )
+        }
+    }
+}
 
 object TeamData {
     val teams = listOf(

@@ -5,8 +5,12 @@ import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothSocket
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.os.Build
 import android.util.Log
 import androidx.core.app.ActivityCompat
 import com.goalstick.android.data.GoalStickConfig
@@ -56,12 +60,8 @@ class BluetoothManager(private val context: Context) {
         private const val WIFI_REQUEST_TIMEOUT_MS = 150_000L
         private const val MAX_RESPONSE_BYTES = 16 * 1024
 
-        private const val UNREACHABLE_MESSAGE =
-            "Couldn't reach GoalStick. Make sure it is powered on and nearby, then tap Reconnect or Scan. " +
-                "If it is blinking magenta it has no WiFi yet: hold its button for 3 seconds until it blinks blue."
-
-        private const val PREFS = "goalstick"
-        private const val PREF_LAST_DEVICE = "last_device_address"
+        const val UNREACHABLE_MESSAGE =
+            "Couldn't reach the GoalStick. Make sure it is powered on and nearby."
     }
 
     /** Result of a request/response exchange. */
@@ -69,7 +69,6 @@ class BluetoothManager(private val context: Context) {
 
     sealed class ConnectionState {
         object Disconnected : ConnectionState()
-        object Scanning : ConnectionState()
         object Connecting : ConnectionState()
         object Connected : ConnectionState()
         data class Error(val message: String) : ConnectionState()
@@ -77,7 +76,6 @@ class BluetoothManager(private val context: Context) {
 
     private val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
     private val bluetoothAdapter: BluetoothAdapter? = bluetoothManager.adapter
-    private val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
     private var bluetoothSocket: BluetoothSocket? = null
 
@@ -92,8 +90,33 @@ class BluetoothManager(private val context: Context) {
     private val _connectionState = MutableStateFlow<ConnectionState>(ConnectionState.Disconnected)
     val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
 
-    private val _discoveredDevices = MutableStateFlow<List<BluetoothDevice>>(emptyList())
-    val discoveredDevices: StateFlow<List<BluetoothDevice>> = _discoveredDevices.asStateFlow()
+    /** True while the phone is scanning for nearby devices. */
+    private val _scanning = MutableStateFlow(false)
+    val scanning: StateFlow<Boolean> = _scanning.asStateFlow()
+
+    /** Every named device the current (or last) scan has found. */
+    private val _discovered = MutableStateFlow<List<KnownStick>>(emptyList())
+    val discovered: StateFlow<List<KnownStick>> = _discovered.asStateFlow()
+
+    private var receiverRegistered = false
+    private val discoveryReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.action) {
+                BluetoothDevice.ACTION_FOUND -> {
+                    @Suppress("DEPRECATION")
+                    val device: BluetoothDevice =
+                        intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE) ?: return
+                    // The name in the broadcast is the one just heard over
+                    // the air; device.name may be a stale cached one.
+                    val name = intent.getStringExtra(BluetoothDevice.EXTRA_NAME) ?: nameOf(device)
+                    if (name.isNullOrBlank()) return
+                    val found = KnownStick(device.address.uppercase(), name)
+                    _discovered.value = _discovered.value.filter { it.address != found.address } + found
+                }
+                BluetoothAdapter.ACTION_DISCOVERY_FINISHED -> _scanning.value = false
+            }
+        }
+    }
 
     // ------------------------------------------------------------------
     // Adapter state and permissions
@@ -122,40 +145,22 @@ class BluetoothManager(private val context: Context) {
             try { device.name } catch (e: SecurityException) { null }
         } else null
 
-    fun looksLikeGoalStick(device: BluetoothDevice): Boolean {
-        val name = nameOf(device) ?: return false
-        return name.contains("goalstick", ignoreCase = true) || name.contains("goalpi", ignoreCase = true)
-    }
-
-    // ------------------------------------------------------------------
-    // Remembered device
-    // ------------------------------------------------------------------
+    /** Can the app scan and connect, as far as Android's permissions go? */
+    fun hasBluetoothPermissions(): Boolean = hasConnectPermission() && hasScanPermission()
 
     /**
-     * The GoalStick we connected to last time. Insecure RFCOMM does not bond,
-     * so the Pi never shows up in the paired list; remembering the address
-     * lets us reconnect without a scan.
+     * Has this stick been paired from the phone's Bluetooth settings? The
+     * app never pairs, and the stick throws such a pairing away, after
+     * which Android refuses to connect until the phone forgets it too.
      */
-    fun getRememberedDevice(): BluetoothDevice? {
-        val address = prefs.getString(PREF_LAST_DEVICE, null) ?: return null
+    fun isPairedInSettings(address: String): Boolean {
+        if (!hasConnectPermission()) return false
         return try {
-            bluetoothAdapter?.getRemoteDevice(address)
+            bluetoothAdapter?.getRemoteDevice(address)?.bondState == BluetoothDevice.BOND_BONDED
         } catch (e: IllegalArgumentException) {
-            prefs.edit().remove(PREF_LAST_DEVICE).apply()
-            null
-        }
-    }
-
-    fun forgetRememberedDevice() {
-        prefs.edit().remove(PREF_LAST_DEVICE).apply()
-    }
-
-    fun getPairedDevices(): List<BluetoothDevice> {
-        if (!hasConnectPermission()) return emptyList()
-        return try {
-            bluetoothAdapter?.bondedDevices?.toList() ?: emptyList()
+            false
         } catch (e: SecurityException) {
-            emptyList()
+            false
         }
     }
 
@@ -163,31 +168,38 @@ class BluetoothManager(private val context: Context) {
     // Discovery
     // ------------------------------------------------------------------
 
-    /** Returns false if discovery could not be started. */
-    fun startDiscovery(): Boolean {
-        if (!hasScanPermission()) {
-            _connectionState.value = ConnectionState.Error("Bluetooth scan permission not granted")
-            return false
+    private fun registerReceiver() {
+        if (receiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(BluetoothDevice.ACTION_FOUND)
+            addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED)
         }
-        val adapter = bluetoothAdapter ?: return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.registerReceiver(discoveryReceiver, filter, Context.RECEIVER_EXPORTED)
+        } else {
+            context.registerReceiver(discoveryReceiver, filter)
+        }
+        receiverRegistered = true
+    }
 
-        _discoveredDevices.value = getPairedDevices().filter { looksLikeGoalStick(it) }
+    /** Start a scan. Returns false if it could not be started. */
+    fun startDiscovery(): Boolean {
+        if (!hasScanPermission()) return false
+        val adapter = bluetoothAdapter ?: return false
+        registerReceiver()
+        _discovered.value = emptyList()
         return try {
             if (adapter.isDiscovering) adapter.cancelDiscovery()
             val started = adapter.startDiscovery()
-            if (started) {
-                _connectionState.value = ConnectionState.Scanning
-            } else {
-                _connectionState.value = ConnectionState.Error("Could not start Bluetooth scan")
-            }
+            _scanning.value = started
             started
         } catch (e: SecurityException) {
-            _connectionState.value = ConnectionState.Error("Bluetooth scan permission not granted")
             false
         }
     }
 
     fun stopDiscovery() {
+        _scanning.value = false
         if (!hasScanPermission()) return
         try {
             bluetoothAdapter?.cancelDiscovery()
@@ -196,65 +208,70 @@ class BluetoothManager(private val context: Context) {
         }
     }
 
-    /** Called by the activity when the system reports discovery has ended. */
-    fun onDiscoveryFinished() {
-        if (_connectionState.value is ConnectionState.Scanning) {
-            _connectionState.value = ConnectionState.Disconnected
+    /** Release everything; the manager is not used again. */
+    fun close() {
+        stopDiscovery()
+        if (receiverRegistered) {
+            try { context.unregisterReceiver(discoveryReceiver) } catch (e: IllegalArgumentException) { /* ignore */ }
+            receiverRegistered = false
         }
-    }
-
-    fun addDiscoveredDevice(device: BluetoothDevice) {
-        // Unnamed devices are never the GoalStick and only clutter the list.
-        if (nameOf(device).isNullOrBlank()) return
-        val current = _discoveredDevices.value
-        val updated = if (current.any { it.address == device.address }) {
-            current.map { if (it.address == device.address) device else it }
-        } else {
-            current + device
-        }
-        // GoalStick-looking devices first, then by name.
-        _discoveredDevices.value = updated.sortedWith(
-            compareByDescending<BluetoothDevice> { looksLikeGoalStick(it) }
-                .thenBy { nameOf(it) ?: "" }
-        )
+        disconnect()
     }
 
     // ------------------------------------------------------------------
     // Connection
     // ------------------------------------------------------------------
 
-    suspend fun connect(device: BluetoothDevice): Boolean = withContext(Dispatchers.IO) {
+    /**
+     * Connect to the stick with this address. No scan and no pairing is
+     * needed: the stick listens all the time and the link is not bonded.
+     */
+    suspend fun connect(address: String): Boolean = withContext(Dispatchers.IO) {
         if (!hasConnectPermission()) {
-            _connectionState.value = ConnectionState.Error("Bluetooth connect permission not granted")
+            _connectionState.value = ConnectionState.Error("Bluetooth permission not granted")
             return@withContext false
         }
-        if (_connectionState.value is ConnectionState.Connecting) {
-            return@withContext false
+        val device = try {
+            bluetoothAdapter?.getRemoteDevice(address.uppercase())
+        } catch (e: IllegalArgumentException) {
+            null
         }
-
-        _connectionState.value = ConnectionState.Connecting
-        stopDiscovery()
-        closeSocket()
-
-        val socket = openSocket(device)
-        if (socket == null) {
-            // A stick that has WiFi is always listening; one that does not
-            // (magenta blink) listens only in pairing mode. Never send
-            // people to Android's Bluetooth settings: a bond made there is
-            // what breaks later connections.
-            currentDevice = null
+        if (device == null) {
             _connectionState.value = ConnectionState.Error(UNREACHABLE_MESSAGE)
             return@withContext false
         }
 
-        bluetoothSocket = socket
-        outputStream = socket.outputStream
-        inputStream = socket.inputStream
-        pending.reset()
-        currentDevice = device
-        prefs.edit().putString(PREF_LAST_DEVICE, device.address).apply()
-        _connectionState.value = ConnectionState.Connected
-        true
+        // Under the same lock as requests, so a request never sees a
+        // half-replaced socket.
+        ioMutex.withLock {
+            _connectionState.value = ConnectionState.Connecting
+            stopDiscovery()     // a scan in progress makes connecting slow and flaky
+            closeSocket()
+
+            val socket = openSocket(device)
+            if (socket == null) {
+                currentDevice = null
+                _connectionState.value = ConnectionState.Error(UNREACHABLE_MESSAGE)
+                return@withLock false
+            }
+
+            bluetoothSocket = socket
+            outputStream = socket.outputStream
+            inputStream = socket.inputStream
+            pending.reset()
+            currentDevice = device
+            _connectionState.value = ConnectionState.Connected
+            true
+        }
+    }
+
+    /**
+     * Close the link but stay "connected": the next request opens it again.
+     * The stick leaves pairing mode when its client hangs up, so this is how
+     * the app hands the stick back after a WiFi change.
+     */
+    suspend fun dropLink() = withContext(Dispatchers.IO) {
+        ioMutex.withLock { closeSocket() }
     }
 
     /**
@@ -461,38 +478,33 @@ class BluetoothManager(private val context: Context) {
 
     suspend fun ping(): CommandResult = request(JSONObject().put("type", "ping"))
 
-    /**
-     * Send team and delay, and WiFi credentials only when both are supplied.
-     * WiFi changes are accepted by the Pi only in pairing mode.
-     */
-    suspend fun sendConfiguration(
-        wifiSsid: String?,
-        wifiPassword: String?,
-        teamAbbr: String,
-        celebrationDelaySeconds: Int = 0
-    ): CommandResult {
-        val sendsWifi = !wifiSsid.isNullOrBlank() && !wifiPassword.isNullOrEmpty()
-        val json = JSONObject().apply {
+    /** Save the team and the celebration delay. Never touches WiFi. */
+    suspend fun saveSettings(teamAbbr: String, celebrationDelaySeconds: Int): CommandResult =
+        request(JSONObject().apply {
             put("type", "config")
             put("team_abbr", teamAbbr)
             put("celebration_delay_seconds", celebrationDelaySeconds)
-            if (sendsWifi) {
-                put("wifi_ssid", wifiSsid)
-                put("wifi_password", wifiPassword)
-            }
-        }
+        })
+
+    /**
+     * Put the stick on a WiFi network. The stick accepts this when it has no
+     * network yet, or after its button has been held; it answers once it
+     * has tried to join.
+     */
+    suspend fun sendWifi(ssid: String, password: String): CommandResult {
         // A WiFi change that may already have arrived is not sent twice:
         // the stick could be half-way through joining the network. So make
-        // sure the link is live first, with a request that can be repeated
-        // (the stick drops us when it switches into pairing mode).
-        if (sendsWifi) {
-            val probe = ping()
-            if (!probe.ok) return probe
-        }
+        // sure the link is live first, with a request that can be repeated.
+        val probe = ping()
+        if (!probe.ok) return probe
         return request(
-            json,
-            timeoutMs = if (sendsWifi) WIFI_REQUEST_TIMEOUT_MS else REQUEST_TIMEOUT_MS,
-            resendAfterSent = !sendsWifi
+            JSONObject().apply {
+                put("type", "config")
+                put("wifi_ssid", ssid)
+                put("wifi_password", password)
+            },
+            timeoutMs = WIFI_REQUEST_TIMEOUT_MS,
+            resendAfterSent = false
         )
     }
 
@@ -505,10 +517,6 @@ class BluetoothManager(private val context: Context) {
             return null
         }
         val configJson = result.json?.optJSONObject("config") ?: return null
-        return GoalStickConfig(
-            teamAbbr = configJson.optString("team_abbr").takeIf { it.isNotBlank() },
-            celebrationDelaySeconds = configJson.optInt("celebration_delay_seconds", 0),
-            ipAddress = configJson.optString("ip_address").takeIf { it.isNotBlank() && it != "null" }
-        )
+        return GoalStickConfig.fromJson(configJson)
     }
 }

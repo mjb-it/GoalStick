@@ -1,40 +1,89 @@
 <resources>
     <string name="app_name">GoalStick</string>
 
-    <!-- Status -->
-    <string name="status_idle">Tap Scan to find your GoalStick. If it has been set up before, tap Reconnect.</string>
-    <string name="status_scanning">Scanning for devices…</string>
-    <string name="status_connecting">Connecting…</string>
-    <string name="status_connected">Connected! Configure your GoalStick below.</string>
-    <string name="status_disconnected">Disconnected from GoalStick.</string>
-    <string name="status_no_devices">No GoalStick found. Make sure it is powered on and nearby, then scan again.</string>
-    <string name="status_pick_device">Select your GoalStick from the list.</string>
-    <string name="ip_address">IP: %1$s</string>
+    <!-- Status line -->
+    <string name="status_searching">Looking for a GoalStick nearby…</string>
+    <string name="status_none_found">No GoalStick found. Make sure it is powered on and nearby.</string>
+    <string name="status_looking_for">Looking for %1$s…</string>
+    <string name="status_looking_for_any">Looking for your GoalSticks…</string>
+    <string name="status_power_hint">Make sure it is powered on and nearby.</string>
+    <string name="status_power_hint_any">Make sure one is powered on and nearby.</string>
+    <string name="status_connecting_to">Connecting to %1$s…</string>
+    <string name="status_connected_to">Connected to %1$s</string>
+    <string name="status_switch_hint">%1$s  ▾</string>
+    <string name="status_no_bluetooth">This phone has no Bluetooth.</string>
+    <string name="status_bluetooth_off">Turn on Bluetooth to reach your GoalStick.</string>
+    <string name="status_no_permission">Allow Bluetooth access so the app can find your GoalStick.</string>
+    <string name="default_stick_name">GoalStick</string>
     <string name="delay_value">%1$ds</string>
-    <string name="unknown_device">Unknown Device</string>
 
     <!-- Buttons -->
-    <string name="button_scan">Scan for Devices</string>
-    <string name="button_reconnect">Reconnect to Last GoalStick</string>
-    <string name="button_send_config">Send Configuration</string>
+    <string name="button_scan_again">Scan again</string>
+    <string name="button_allow_bluetooth">Allow Bluetooth access</string>
+    <string name="button_save">Save</string>
     <string name="button_test_goal">🚨 Test Goal Celebration</string>
-    <string name="button_disconnect">Disconnect</string>
+    <string name="button_test_lights">Test lights</string>
+    <string name="button_change_wifi">Change WiFi</string>
+    <string name="button_connect_wifi">Connect stick to WiFi</string>
+    <string name="button_other_stick">Use a different stick</string>
+    <string name="button_cancel">Cancel</string>
 
-    <!-- Configuration -->
-    <string name="section_wifi">WiFi Configuration</string>
+    <!-- A stick a scan found -->
+    <string name="offer_one_title">Found %1$s</string>
+    <string name="offer_one_message">Connect to it? The app will reconnect to it by itself from now on.</string>
+    <string name="offer_many_title">Found %1$d GoalSticks</string>
+    <string name="offer_connect">Connect</string>
+    <string name="offer_not_now">Not now</string>
+
+    <!-- Switching sticks -->
+    <string name="switcher_title">Your GoalSticks</string>
+    <string name="switcher_connected">%1$s (connected)</string>
+    <string name="switcher_add">+ Add another stick</string>
+    <string name="switcher_hint">Tap to switch. Press and hold to forget.</string>
+    <string name="forget_title">Forget %1$s?</string>
+    <string name="forget_message">The app will stop connecting to it. You can add it again with a scan.</string>
+    <string name="forget_confirm">Forget</string>
+
+    <!-- A stick that was paired in the phone's Bluetooth settings -->
+    <string name="paired_title">Remove %1$s from Bluetooth settings</string>
+    <string name="paired_message">Your phone has this GoalStick paired in its Bluetooth settings. The app doesn\'t use pairing, and that pairing stops it from connecting.\n\nOpen Bluetooth settings, tap the gear next to %1$s and choose Forget. Then come back here.</string>
+    <string name="paired_open_settings">Open Bluetooth settings</string>
+    <string name="paired_later">Later</string>
+
+    <!-- A stick with no WiFi -->
+    <string name="setup_title">%1$s needs WiFi</string>
+    <string name="setup_message">It can\'t follow games until it\'s on your network.</string>
+    <string name="setup_joining">Joining the network. This can take a minute…</string>
+
+    <!-- Settings -->
+    <string name="wifi_summary">WiFi: %1$s (%2$s)</string>
+    <string name="wifi_summary_offline">WiFi: %1$s (not connected)</string>
+    <string name="wifi_summary_unnamed">WiFi: connected (%1$s)</string>
+    <string name="wifi_summary_none">WiFi: not connected</string>
     <string name="hint_ssid">WiFi Network Name (SSID)</string>
     <string name="hint_password">WiFi Password</string>
-    <string name="wifi_help">WiFi is only changed when a password is entered, and only on the connection made right after holding the GoalStick button (its light blinks blue, then flashes green when the app connects). Leave the password empty to keep the current network. Always connect through this app — do not pair GoalStick in your phone\'s Bluetooth settings.</string>
     <string name="section_team">Select Your Team</string>
     <string name="section_delay">Broadcast Delay (seconds)</string>
     <string name="delay_help">Delay the light celebration to sync with your TV broadcast</string>
-    <string name="section_test">Test</string>
     <string name="error_ssid_required">WiFi network name required</string>
+    <string name="error_ssid_length">Network names are at most 32 characters</string>
     <string name="error_password_length">Password must be 8 to 63 characters</string>
 
+    <!-- Changing WiFi -->
+    <string name="wifi_dialog_title">Change WiFi</string>
+    <string name="wifi_dialog_hold_button">Hold the button on the stick for 3 seconds, until it blinks blue. That unlocks its WiFi settings.</string>
+    <string name="wifi_dialog_hold_button_unknown">Hold the button on the stick for 3 seconds, until it blinks blue. Then enter the network it should join.</string>
+    <string name="wifi_dialog_reconnecting">Reconnecting to the stick…</string>
+    <string name="wifi_dialog_ready">The stick is ready. Enter the network it should join.</string>
+    <string name="wifi_dialog_confirm">Change WiFi</string>
+
     <!-- Toasts -->
-    <string name="toast_bt_permissions">Bluetooth permissions are required to find GoalStick</string>
-    <string name="toast_bt_unsupported">Bluetooth is not supported on this device</string>
-    <string name="toast_bt_disabled">Please turn on Bluetooth</string>
+    <string name="toast_bt_permissions">Bluetooth access is needed to find your GoalStick. You can allow it in the app\'s settings.</string>
     <string name="toast_scan_failed">Could not start scanning. Check that Bluetooth and Location are on.</string>
+    <string name="toast_nothing_new">No new GoalStick found nearby.</string>
+    <string name="toast_settings_saved">Saved.</string>
+    <string name="toast_wifi_saved">The stick is on the network.</string>
+    <string name="toast_needs_button">The stick only accepts a WiFi change after its button has been held for 3 seconds (it blinks blue).</string>
+    <string name="toast_join_failed">The stick couldn\'t join that network. Check the name and password.</string>
+    <string name="toast_too_fast">Give it a few seconds between tests.</string>
 </resources>

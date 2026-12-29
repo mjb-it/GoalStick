@@ -22,63 +22,130 @@
             android:layout_gravity="center_horizontal"
             android:layout_marginBottom="8dp" />
 
-        <!-- Status -->
+        <!-- Which stick, and whether we are connected. Tap to switch sticks. -->
         <TextView
             android:id="@+id/statusText"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="@string/status_idle"
+            android:minHeight="48dp"
+            android:text="@string/status_searching"
             android:gravity="center"
             android:layout_gravity="center_horizontal"
+            android:paddingHorizontal="12dp"
             android:layout_marginBottom="8dp" />
 
-        <!-- IP Address -->
-        <TextView
-            android:id="@+id/ipAddressText"
+        <ProgressBar
+            android:id="@+id/searchProgressBar"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text=""
-            android:textSize="12sp"
-            android:textColor="?attr/colorOnSurfaceVariant"
             android:layout_gravity="center_horizontal"
-            android:layout_marginBottom="16dp"
             android:visibility="gone" />
 
-        <!-- Reconnect Button (shown when a GoalStick was connected before) -->
+        <!-- "Scan again" or "Allow Bluetooth access", when there is something to do -->
         <Button
-            android:id="@+id/reconnectButton"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="@string/button_reconnect"
-            android:visibility="gone"
-            android:layout_marginBottom="8dp" />
-
-        <!-- Scan Button -->
-        <Button
-            android:id="@+id/scanButton"
+            android:id="@+id/actionButton"
             style="@style/Widget.MaterialComponents.Button.OutlinedButton"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="@string/button_scan"
-            android:layout_marginBottom="16dp" />
+            android:text="@string/button_scan_again"
+            android:visibility="gone"
+            android:layout_marginTop="8dp" />
 
-        <!-- Discovery Progress -->
-        <ProgressBar
-            android:id="@+id/discoveryProgressBar"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_gravity="center_horizontal"
-            android:visibility="gone" />
-
-        <!-- Device List -->
-        <androidx.recyclerview.widget.RecyclerView
-            android:id="@+id/devicesRecyclerView"
+        <!-- A stick with no WiFi: nothing else is offered until it has a network -->
+        <LinearLayout
+            android:id="@+id/setupLayout"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:visibility="gone"
-            android:layout_marginBottom="16dp" />
+            android:orientation="vertical"
+            android:visibility="gone">
 
-        <!-- Configuration Section -->
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="1dp"
+                android:background="@android:color/darker_gray"
+                android:layout_marginVertical="16dp" />
+
+            <TextView
+                android:id="@+id/setupTitle"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:textSize="20sp"
+                android:textStyle="bold"
+                android:layout_marginBottom="8dp" />
+
+            <TextView
+                android:id="@+id/setupMessage"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/setup_message"
+                android:layout_marginBottom="16dp" />
+
+            <com.google.android.material.textfield.TextInputLayout
+                android:id="@+id/setupSsidLayout"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:hint="@string/hint_ssid"
+                style="@style/Widget.MaterialComponents.TextInputLayout.OutlinedBox"
+                android:layout_marginBottom="12dp">
+
+                <com.google.android.material.textfield.TextInputEditText
+                    android:id="@+id/setupSsidInput"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:inputType="text" />
+
+            </com.google.android.material.textfield.TextInputLayout>
+
+            <com.google.android.material.textfield.TextInputLayout
+                android:id="@+id/setupPasswordLayout"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:hint="@string/hint_password"
+                style="@style/Widget.MaterialComponents.TextInputLayout.OutlinedBox"
+                app:endIconMode="password_toggle"
+                android:layout_marginBottom="16dp">
+
+                <com.google.android.material.textfield.TextInputEditText
+                    android:id="@+id/setupPasswordInput"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:inputType="textPassword" />
+
+            </com.google.android.material.textfield.TextInputLayout>
+
+            <Button
+                android:id="@+id/setupConnectButton"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/button_connect_wifi" />
+
+            <ProgressBar
+                android:id="@+id/setupProgressBar"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="center_horizontal"
+                android:layout_marginTop="16dp"
+                android:visibility="gone" />
+
+            <Button
+                android:id="@+id/setupTestButton"
+                style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/button_test_lights"
+                android:layout_marginTop="24dp" />
+
+            <Button
+                android:id="@+id/setupSwitchButton"
+                style="@style/Widget.MaterialComponents.Button.TextButton"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/button_other_stick"
+                android:layout_marginTop="8dp" />
+
+        </LinearLayout>
+
+        <!-- A stick that is set up: everyday settings -->
         <LinearLayout
             android:id="@+id/configLayout"
             android:layout_width="match_parent"
@@ -92,52 +159,29 @@
                 android:background="@android:color/darker_gray"
                 android:layout_marginVertical="16dp" />
 
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="@string/section_wifi"
-                android:textSize="20sp"
-                android:textStyle="bold"
-                android:layout_marginBottom="8dp" />
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="@string/wifi_help"
-                android:textSize="12sp"
-                android:textColor="@android:color/darker_gray"
-                android:layout_marginBottom="12dp" />
-
-            <com.google.android.material.textfield.TextInputLayout
+            <!-- WiFi is shown, not asked for: changing it is its own step -->
+            <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:hint="@string/hint_ssid"
-                style="@style/Widget.MaterialComponents.TextInputLayout.OutlinedBox"
-                android:layout_marginBottom="12dp">
-
-                <com.google.android.material.textfield.TextInputEditText
-                    android:id="@+id/wifiSsidInput"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:inputType="text" />
-
-            </com.google.android.material.textfield.TextInputLayout>
-
-            <com.google.android.material.textfield.TextInputLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:hint="@string/hint_password"
-                style="@style/Widget.MaterialComponents.TextInputLayout.OutlinedBox"
-                app:endIconMode="password_toggle"
+                android:orientation="horizontal"
+                android:gravity="center_vertical"
                 android:layout_marginBottom="16dp">
 
-                <com.google.android.material.textfield.TextInputEditText
-                    android:id="@+id/wifiPasswordInput"
-                    android:layout_width="match_parent"
+                <TextView
+                    android:id="@+id/wifiSummaryText"
+                    android:layout_width="0dp"
                     android:layout_height="wrap_content"
-                    android:inputType="textPassword" />
+                    android:layout_weight="1"
+                    android:text="@string/wifi_summary_none" />
 
-            </com.google.android.material.textfield.TextInputLayout>
+                <Button
+                    android:id="@+id/changeWifiButton"
+                    style="@style/Widget.MaterialComponents.Button.TextButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="@string/button_change_wifi" />
+
+            </LinearLayout>
 
             <TextView
                 android:layout_width="wrap_content"
@@ -199,10 +243,10 @@
             </LinearLayout>
 
             <Button
-                android:id="@+id/sendConfigButton"
+                android:id="@+id/saveButton"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="@string/button_send_config"
+                android:text="@string/button_save"
                 android:enabled="false" />
 
             <View
@@ -210,14 +254,6 @@
                 android:layout_height="1dp"
                 android:background="@android:color/darker_gray"
                 android:layout_marginVertical="24dp" />
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="@string/section_test"
-                android:textSize="20sp"
-                android:textStyle="bold"
-                android:layout_marginBottom="16dp" />
 
             <Button
                 android:id="@+id/testGoalButton"
@@ -234,14 +270,6 @@
                 android:layout_gravity="center_horizontal"
                 android:layout_marginTop="16dp"
                 android:visibility="gone" />
-
-            <Button
-                android:id="@+id/disconnectButton"
-                style="@style/Widget.MaterialComponents.Button.TextButton"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="@string/button_disconnect"
-                android:layout_marginTop="24dp" />
 
         </LinearLayout>
 
