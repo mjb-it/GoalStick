@@ -10,6 +10,7 @@ passes, so a main loop that has hung is restarted too.
 """
 
 import logging
+import os
 import threading
 import time
 from typing import Callable, Optional
@@ -25,6 +26,31 @@ except ImportError:  # pragma: no cover - depends on environment
     log.debug("sdnotify not available - watchdog disabled")
 
 
+# One notifier for the whole process: see _open_notifier.
+_notifier = None
+_notifier_lock = threading.Lock()
+
+
+def _open_notifier():
+    """
+    The process's connection to systemd, or None when there is none.
+
+    Opening it takes NOTIFY_SOCKET out of the environment, so the commands
+    the service runs do not inherit it. bluetoothctl (like any tool built on
+    BlueZ's main loop) sends STOPPING=1 to that socket when it exits; with
+    the variable inherited, every bluetoothctl call told systemd the service
+    was stopping, and systemd killed the service TimeoutStopSec later.
+    """
+    global _notifier
+    if not WATCHDOG_AVAILABLE:
+        return None
+    with _notifier_lock:
+        if _notifier is None:
+            _notifier = sdnotify.SystemdNotifier()
+            os.environ.pop("NOTIFY_SOCKET", None)
+        return _notifier
+
+
 class SystemdWatchdog:
     def __init__(self, interval: float = 20.0, health_check: Optional[Callable[[], bool]] = None):
         self.interval = interval
@@ -33,7 +59,7 @@ class SystemdWatchdog:
         # ping only proves that this thread is alive.
         self._health_check = health_check
         self._reported_unhealthy = False
-        self._notifier = sdnotify.SystemdNotifier() if WATCHDOG_AVAILABLE else None
+        self._notifier = _open_notifier()
         self._thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
         self._started = False

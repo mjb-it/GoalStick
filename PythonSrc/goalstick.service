@@ -9,7 +9,10 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-NotifyAccess=all
+# Only the service's own process may report its state. With "all", a
+# command it runs can speak for it: bluetoothctl sends STOPPING=1 when it
+# exits, which made systemd kill the service 20 seconds later.
+NotifyAccess=main
 User=root
 Group=root
 WorkingDirectory=__INSTALL_DIR__/PythonSrc
