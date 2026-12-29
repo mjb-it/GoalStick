@@ -37,6 +37,10 @@ The ESP32 listens on **Hardware Serial 2** (mapped to GPIO 16\) with the followi
 | **Celebration** | `C:RRGGBB,RRGGBB...` | Triggers the goal animation using the provided hex colors. |
 | **Idle** | `I` | Stops any current animation and clears the strip. |
 | **Ping** | `P` | Health check. ESP32 responds with `PONG\\n`. |
+| **Solid colour** | `S:RRGGBB` | Lights the whole strip in one colour until the next command. Used for status indication. Protocol version 2. |
+| **Version** | `V` | ESP32 responds with `GS:<protocol version>\\n` (currently `GS:2`). Firmware older than version 2 does not answer; the Pi then avoids `S:`. |
+
+Lines longer than 64 characters are discarded whole.
 
 Export to Sheets
 
