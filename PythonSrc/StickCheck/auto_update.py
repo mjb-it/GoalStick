@@ -200,8 +200,11 @@ ALLOWED_SIGNERS_FILE = Path("/etc/goalstick/update-allowed-signers")
 
 
 def _git(args: list, timeout: int = 30) -> subprocess.CompletedProcess:
+    # core.fileMode=false: a tracked script that was made executable on the
+    # device (`make deploy` does that to every script) is not a local change.
+    # Otherwise git refuses any fast-forward that touches such a file.
     return subprocess.run(
-        ["git", *args],
+        ["git", "-c", "core.fileMode=false", *args],
         cwd=get_install_dir(),
         capture_output=True,
         text=True,

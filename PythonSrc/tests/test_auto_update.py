@@ -1,4 +1,5 @@
 import json
+import subprocess
 import sys
 from datetime import date
 from types import SimpleNamespace
@@ -329,3 +330,57 @@ class TestInstallFixups:
         monkeypatch.setattr(au, "ensure_bluetooth_compat", lambda: ran.append("bluetooth") or False)
         au.apply_install_fixups()
         assert ran == ["unit", "bluetooth"]
+
+
+class TestUpdateOnADeployedCheckout:
+    """
+    `make deploy` marks every script executable, including ones the
+    repository tracks as plain files. To git that is a local change, and a
+    fast-forward that touches such a file was refused: the stick stayed on
+    its old code with a daily "Git fast-forward failed" in the log.
+    """
+
+    @staticmethod
+    def git(cwd, *args):
+        done = subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+             "-c", "commit.gpgsign=false", *args],
+            cwd=cwd, capture_output=True, text=True,
+        )
+        assert done.returncode == 0, done.stderr
+        return done.stdout.strip()
+
+    @pytest.fixture
+    def checkout(self, tmp_path, monkeypatch):
+        upstream = tmp_path / "upstream"
+        upstream.mkdir()
+        self.git(upstream, "init", "-q", "-b", "main")
+        (upstream / "setup.sh").write_text("echo one\n")
+        self.git(upstream, "add", ".")
+        self.git(upstream, "commit", "-q", "-m", "one")
+
+        stick = tmp_path / "stick"
+        self.git(tmp_path, "clone", "-q", str(upstream), str(stick))
+        self.git(stick, "config", "core.fileMode", "true")
+        (stick / "setup.sh").chmod(0o755)  # what `make deploy` does
+
+        (upstream / "setup.sh").write_text("echo two\n")
+        self.git(upstream, "commit", "-q", "-am", "two")
+        self.git(stick, "fetch", "-q")
+
+        monkeypatch.setattr(au, "get_install_dir", lambda: stick)
+        return stick
+
+    def test_update_is_not_blocked_by_a_script_made_executable(self, checkout):
+        merged = au._git(["merge", "--ff-only", "origin/main"])
+
+        assert merged.returncode == 0, merged.stderr
+        assert (checkout / "setup.sh").read_text() == "echo two\n"
+
+    def test_a_real_local_edit_still_blocks_the_update(self, checkout):
+        (checkout / "setup.sh").write_text("echo mine\n")
+
+        merged = au._git(["merge", "--ff-only", "origin/main"])
+
+        assert merged.returncode != 0
+        assert (checkout / "setup.sh").read_text() == "echo mine\n"
