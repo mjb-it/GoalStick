@@ -4,7 +4,7 @@ import shutil
 import subprocess
 import uuid
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, NamedTuple, Optional, Tuple
 
 from .system_files import remove_system_path, write_system_file
 
@@ -104,6 +104,57 @@ def is_wifi_configured() -> bool:
     except Exception as e:
         log.debug(f"Error checking WiFi config: {e}")
         return False
+
+
+class WifiStatus(NamedTuple):
+    configured: bool
+    ssid: Optional[str]     # the network's name, when it can be read
+
+
+def _nmcli_unescape(value: str) -> str:
+    """nmcli's terse output puts a backslash before ':' and '\\'."""
+    return re.sub(r"\\(.)", r"\1", value)
+
+
+def wifi_status() -> WifiStatus:
+    """
+    Whether WiFi is set up and for which network, for display in the app.
+    The network the stick is connected to is preferred over other profiles.
+    """
+    if not _nmcli_available():
+        return WifiStatus(is_wifi_configured(), None)
+    try:
+        # UUID last: it is the one field that never needs unescaping.
+        listing = subprocess.run(
+            ["nmcli", "-t", "-f", "TYPE,ACTIVE,UUID", "connection", "show"],
+            capture_output=True, text=True, timeout=10,
+        )
+    except Exception as e:
+        log.debug(f"Could not list connections: {e}")
+        return WifiStatus(is_wifi_configured(), None)
+
+    wireless = []
+    if listing.returncode == 0:
+        for line in listing.stdout.splitlines():
+            parts = line.split(":")
+            if len(parts) == 3 and parts[0] == "802-11-wireless":
+                wireless.append((parts[1] != "yes", parts[2]))
+    if not wireless:
+        # Same answer as is_wifi_configured(), which also knows wpa_supplicant
+        return WifiStatus(is_wifi_configured(), None)
+
+    _, conn_uuid = sorted(wireless)[0]      # active profiles sort first
+    ssid = None
+    try:
+        detail = subprocess.run(
+            ["nmcli", "-g", "802-11-wireless.ssid", "connection", "show", "uuid", conn_uuid],
+            capture_output=True, text=True, timeout=10,
+        )
+        if detail.returncode == 0:
+            ssid = _nmcli_unescape(detail.stdout.strip("\n")) or None
+    except Exception as e:
+        log.debug(f"Could not read the network name: {e}")
+    return WifiStatus(True, ssid)
 
 
 def configure_wifi(ssid: str, password: str) -> bool:

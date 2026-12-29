@@ -25,8 +25,8 @@ section "1. Is the GoalStick service running, and in which mode?"
 systemctl is-active goalstick.service || problem "goalstick.service is not active"
 systemctl show goalstick.service -p ActiveEnterTimestamp -p NRestarts -p StatusText
 if journalctl -u goalstick.service -b --no-pager 2>/dev/null | grep -q "WiFi not configured"; then
-    echo "NOTE: the service is waiting for WiFi setup (magenta blink). In that mode it"
-    echo "      listens for the app only after the button has been held for 3 seconds."
+    echo "NOTE: the service started without WiFi (magenta blink). It listens for the app"
+    echo "      all the same, and accepts a first network from it without the button."
 fi
 
 section "2. Is bluetoothd running with --compat (needed to publish the serial port record)?"
@@ -55,6 +55,14 @@ echo "$HCI" | grep -q "ISCAN" || problem "adapter is not discoverable (no ISCAN)
 section "4. What does BlueZ think (discoverable timeout, LE, pairable)?"
 SHOW="$(bluetoothctl show 2>&1)"
 echo "$SHOW" | grep -E "Controller|Name|Alias|Powered|Discoverable|Pairable" || echo "$SHOW"
+ALIAS="$(echo "$SHOW" | sed -n 's/^[[:space:]]*Alias: *//p' | head -n 1)"
+case "$ALIAS" in
+    GoalStick*) ;;
+    *) problem "the stick shows as '$ALIAS', not GoalStick-XXXX: the app recognises a new stick by that name" ;;
+esac
+if echo "$SHOW" | grep -qE "^[[:space:]]*Pairable: yes"; then
+    problem "the adapter accepts pairing: a phone paired from Android's Bluetooth settings is later locked out"
+fi
 TIMEOUT="$(echo "$SHOW" | sed -n 's/.*DiscoverableTimeout: *\(0x[0-9a-fA-F]*\).*/\1/p' | head -n 1)"
 if [ -n "$TIMEOUT" ] && [ "$((TIMEOUT))" -ne 0 ]; then
     problem "DiscoverableTimeout is $((TIMEOUT))s: BlueZ stops being discoverable that long after the service starts"
@@ -71,7 +79,7 @@ section "5. Is a phone bonded? (it must not be: the app never bonds)"
 BONDED="$(bluetoothctl devices Paired 2>/dev/null)"
 if [ -n "$BONDED" ]; then
     echo "$BONDED"
-    problem "a phone is bonded to the stick (paired from Android's Bluetooth settings): remove it here and 'Forget' the stick on the phone"
+    problem "a phone is bonded to the stick (paired from Android's Bluetooth settings): restart goalstick.service to clear it, and 'Forget' the stick on the phone"
 else
     echo "(none - good)"
 fi

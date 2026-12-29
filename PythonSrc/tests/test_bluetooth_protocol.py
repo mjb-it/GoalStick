@@ -601,6 +601,9 @@ def background_env(monkeypatch, store, led):
     monkeypatch.setattr(bluetooth_server, "_ensure_adapter_up", lambda attempts=3: True)
     monkeypatch.setattr(bluetooth_server, "_set_scan_mode", lambda discoverable: None)
     monkeypatch.setattr(bluetooth_server, "_register_sdp_service", lambda channel: None)
+    monkeypatch.setattr(bluetooth_server, "clear_paired_devices", lambda: True)
+    monkeypatch.setattr(bluetooth_server, "_set_device_name", lambda name: None)
+    monkeypatch.setattr(bluetooth_server, "stick_name", lambda: "GoalStick-0720")
     monkeypatch.setattr(BluetoothCommandServer, "RESTART_BACKOFF_SECONDS", 0.01)
     monkeypatch.setattr(BluetoothCommandServer, "BIND_RETRY_SECONDS", 0.01)
     monkeypatch.setattr(CommandHandler, "_get_ip_address", staticmethod(lambda: "10.0.0.5"))
@@ -755,3 +758,141 @@ class TestDiscoverability:
         cmds = self.commands(monkeypatch, False)
         assert not any("discoverable-timeout" in c for c in cmds)
         assert ["bluetoothctl", "discoverable", "off"] in cmds
+
+
+class TestStickName:
+    """Every stick names itself, so the app can recognise one it has never seen."""
+
+    def test_name_ends_with_the_last_four_characters_of_the_address(self, monkeypatch):
+        monkeypatch.setattr(bluetooth_server, "_get_local_bluetooth_address", lambda: "b8:27:eb:67:07:20")
+        assert bluetooth_server.stick_name() == "GoalStick-0720"
+
+    def test_two_sticks_from_one_image_get_different_names(self, monkeypatch):
+        names = []
+        for address in ("B8:27:EB:67:07:20", "B8:27:EB:11:3A:9C"):
+            monkeypatch.setattr(bluetooth_server, "_get_local_bluetooth_address", lambda a=address: a)
+            names.append(bluetooth_server.stick_name())
+        assert names == ["GoalStick-0720", "GoalStick-3A9C"]
+
+    def test_still_recognisable_when_the_address_cannot_be_read(self, monkeypatch):
+        monkeypatch.setattr(bluetooth_server, "_get_local_bluetooth_address", lambda: None)
+        assert bluetooth_server.stick_name() == "GoalStick"
+
+    def test_pairing_mode_uses_the_same_name(self, monkeypatch):
+        monkeypatch.setattr(bluetooth_server, "stick_name", lambda: "GoalStick-0720")
+        assert BluetoothServer().config.device_name == "GoalStick-0720"
+
+    def test_a_configured_name_wins(self, monkeypatch):
+        monkeypatch.setattr(bluetooth_server, "stick_name", lambda: "GoalStick-0720")
+        assert BluetoothServer(BluetoothServerConfig(device_name="bench")).config.device_name == "bench"
+
+
+class TestPairingIsRefused:
+    """
+    The app never pairs. A pairing made from the phone's Bluetooth settings
+    leaves a key on both sides; once one side loses it the phone is locked
+    out ("incorrect PIN or passkey"). So the adapter never accepts one.
+    """
+
+    @pytest.mark.parametrize("discoverable", [True, False])
+    def test_adapter_is_never_pairable(self, monkeypatch, discoverable):
+        cmds = []
+        monkeypatch.setattr(bluetooth_server, "_run_command",
+                            lambda cmd, timeout=10, input=None: cmds.append(cmd) or (True, ""))
+        bluetooth_server._set_scan_mode(discoverable=discoverable)
+        assert ["bluetoothctl", "pairable", "off"] in cmds
+        assert ["bluetoothctl", "pairable", "on"] not in cmds
+
+    def test_everyday_listener_clears_old_pairings_and_names_the_stick_before_it_is_visible(
+            self, background_env, monkeypatch):
+        calls = []
+        monkeypatch.setattr(bluetooth_server, "clear_paired_devices", lambda: calls.append("clear") or True)
+        monkeypatch.setattr(bluetooth_server, "_set_device_name", lambda name: calls.append(name))
+        monkeypatch.setattr(bluetooth_server, "_set_scan_mode", lambda discoverable: calls.append("visible"))
+        server = background_env(ScriptedServerSocket([]))
+        server.start()
+        assert wait_for(lambda: "visible" in calls)
+        assert calls[:3] == ["clear", "GoalStick-0720", "visible"]
+
+
+class TestWifiState:
+    """What the stick tells the app about WiFi, and when it accepts a change."""
+
+    @pytest.fixture
+    def wifi(self, monkeypatch):
+        import StickCheck.wifi_config as wc
+        state = {"configured": True, "ssid": "Home", "applied": []}
+        monkeypatch.setattr(wc, "wifi_status", lambda: wc.WifiStatus(state["configured"], state["ssid"]))
+        monkeypatch.setattr(wc, "is_wifi_configured", lambda: state["configured"])
+        monkeypatch.setattr(wc, "configure_wifi", lambda s, p: state["applied"].append((s, p)) or True)
+        monkeypatch.setattr(CommandHandler, "_get_ip_address", staticmethod(lambda: "10.0.0.5"))
+        return state
+
+    def config(self, handler):
+        return handler.handle({"type": "get_config"})["config"]
+
+    def test_app_is_told_the_network_and_that_a_change_needs_the_button(self, wifi, store, led):
+        h = CommandHandler(led_controller=led, config_store=store, allow_wifi=False, device_name="GoalStick-0720")
+        config = self.config(h)
+        assert config["wifi_configured"] is True
+        assert config["wifi_ssid"] == "Home"
+        assert config["wifi_change_allowed"] is False
+        assert config["name"] == "GoalStick-0720"
+
+    def test_app_is_told_when_the_stick_has_no_wifi(self, wifi, store, led):
+        wifi.update(configured=False, ssid=None)
+        h = CommandHandler(led_controller=led, config_store=store, allow_wifi=False, device_name="x")
+        config = self.config(h)
+        assert config["wifi_configured"] is False
+        assert config["wifi_ssid"] is None
+
+    def test_pairing_mode_reports_that_wifi_can_be_changed(self, wifi, store, led):
+        h = CommandHandler(led_controller=led, config_store=store, allow_wifi=True, device_name="x")
+        assert self.config(h)["wifi_change_allowed"] is True
+
+    def test_permission_can_change_while_a_client_is_connected(self, wifi, store, led):
+        allowed = [False]
+        h = CommandHandler(led_controller=led, config_store=store, allow_wifi=lambda: allowed[0], device_name="x")
+        request = {"type": "config", "wifi_ssid": "Home", "wifi_password": "secret123"}
+        assert h.handle(request)["status"] == "error"
+        allowed[0] = True
+        assert self.config(h)["wifi_change_allowed"] is True
+        assert h.handle(request) == {"status": "ok", "wifi": "ok"}
+
+    def test_a_stick_with_no_wifi_accepts_its_first_network_without_the_button(self, wifi, background_env):
+        wifi.update(configured=False, ssid=None)
+        client = FakeClientSocket([b'{"type":"config","wifi_ssid":"Home","wifi_password":"secret123"}\n'])
+        server = background_env(ScriptedServerSocket([client]))
+        server.start()
+        assert wait_for(lambda: client.sent.endswith(b"\n"))
+        assert json.loads(client.sent) == {"status": "ok", "wifi": "ok"}
+        assert wifi["applied"] == [("Home", "secret123")]
+
+    def test_a_stick_that_has_wifi_still_needs_the_button_to_change_it(self, wifi, background_env):
+        client = FakeClientSocket([b'{"type":"config","wifi_ssid":"Other","wifi_password":"secret123"}\n'])
+        server = background_env(ScriptedServerSocket([client]))
+        server.start()
+        assert wait_for(lambda: client.sent.endswith(b"\n"))
+        assert json.loads(client.sent)["status"] == "error"
+        assert wifi["applied"] == []
+
+    def test_server_is_busy_while_a_request_is_being_handled(self, wifi, background_env, monkeypatch):
+        import threading
+        import StickCheck.wifi_config as wc
+        wifi.update(configured=False, ssid=None)
+        joining, finish = threading.Event(), threading.Event()
+
+        def slow_join(ssid, password):
+            joining.set()
+            finish.wait(5)
+            return True
+
+        monkeypatch.setattr(wc, "configure_wifi", slow_join)
+        client = FakeClientSocket([b'{"type":"config","wifi_ssid":"Home","wifi_password":"secret123"}\n'])
+        server = background_env(ScriptedServerSocket([client]))
+        assert server.is_busy() is False
+        server.start()
+        assert joining.wait(2)
+        assert server.is_busy() is True
+        finish.set()
+        assert wait_for(lambda: not server.is_busy())

@@ -44,7 +44,7 @@ Python service for monitoring NHL games and triggering LED celebrations on a Ras
 | GPIO 17        | Button (one side) |
 | GND            | Button (other side) |
 
-- **Hold 3 seconds**: Enter Bluetooth pairing mode
+- **Hold 3 seconds**: Unlock WiFi changes from the app ("pairing mode")
 - **Hold 10 seconds**: Factory reset (clears WiFi, Bluetooth, config)
 
 ### Status Indicator (via LED Strip)
@@ -57,10 +57,10 @@ The LED strip is used for status indication. No separate status LED needed.
 |-------|---------|---------|
 | Off | - | Normal operation |
 | Yellow | Solid | Booting |
-| Magenta | Slow blink | WiFi not configured (needs setup) |
-| Blue | Slow blink | Bluetooth pairing mode - waiting for the app to connect |
-| Green | Flash, then off | App connected - pairing complete (no configuration needed) |
-| Red | Flash, then off | Pairing timed out - nothing connected |
+| Magenta | Slow blink | WiFi not configured - open the app, it asks for the network |
+| Blue | Slow blink | Button was held - waiting for the app, which may now change WiFi |
+| Green | Flash, then off | App connected - WiFi can be changed from it |
+| Red | Flash, then off | Nothing connected before the timeout |
 | Cyan | Slow blink | Updating |
 | Red | Solid | Error |
 | Red | Fast blink | No network connectivity |
@@ -345,9 +345,9 @@ JSON object followed by `
 | Type | Direction | Notes |
 |------|-----------|-------|
 | `ping` | app → Pi | Replies `{"status":"ok","type":"pong"}` |
-| `get_config` | app → Pi | Returns `team_abbr`, `celebration_delay_seconds`, `ip_address` |
+| `get_config` | app → Pi | Returns `name`, `team_abbr`, `celebration_delay_seconds`, `ip_address`, `wifi_configured`, `wifi_ssid`, `wifi_change_allowed` |
 | `test_goal` | app → Pi | Fires a celebration; rate-limited to one per 3s |
-| `config` | app → Pi | `team_abbr`, `celebration_delay_seconds`, and in **pairing mode only** `wifi_ssid`/`wifi_password` |
+| `config` | app → Pi | `team_abbr`, `celebration_delay_seconds`, and `wifi_ssid`/`wifi_password` when `wifi_change_allowed` |
 
 Validation on the Pi: team abbreviations must be 2-3 letters and present in
 `team_colors.json`; delays are clamped to 0-180s; SSIDs must be 1-32 bytes
@@ -356,16 +356,30 @@ characters or a 64-hex PSK. Messages over 4 KB or non-UTF-8 data close the
 connection.
 
 Two servers share this protocol:
-- **Pairing mode** (button hold 3s or `main.py --pair`): adapter is
-  discoverable for 3 minutes and WiFi credentials are accepted. This is the
-  only path that can change WiFi, so physical access to the button is the gate.
-  All bonded devices are removed first: the app never bonds, so a bond only
-  exists if someone paired the stick from Android's Bluetooth settings, and a
-  stale one makes the controller reject that phone ("incorrect PIN or
-  passkey") before the server ever sees it. Connect through the app; do not
-  pair in Android settings.
-- **Background server** (always on): accepts `ping`, `get_config`,
-  `test_goal` and team/delay changes. WiFi fields are refused.
+- **Everyday server** (always on, also before WiFi is set up): accepts
+  `ping`, `get_config`, `test_goal` and team/delay changes. It accepts WiFi
+  credentials only while the stick has no WiFi at all, which is how a new
+  stick gets its first network without anyone touching it.
+- **Pairing mode** (button hold 3s or `main.py --pair`): replaces the
+  everyday server until the app disconnects, and accepts WiFi credentials.
+  This is the only way to change the WiFi of a stick that already has one,
+  so physical access to the button is the gate.
+
+`wifi_change_allowed` in `get_config` says which of the two the app is
+talking to; the app shows "hold the button" until it turns true.
+
+Each stick names itself `GoalStick-XXXX` (the last four characters of its
+Bluetooth address) every time it starts listening, whatever its hostname.
+The app recognises a stick it has never seen by that name, and remembers
+sticks by address after that.
+
+The stick never accepts a pairing (`bluetoothctl pairable off`), and every
+start of either server removes any that exist. The app does not pair: its
+connection asks for no bonding, which the kernel accepts regardless. What is
+refused is a pairing started from Android's Bluetooth settings. Such a
+pairing leaves a key on both sides, and once one side loses it the
+controller rejects that phone ("incorrect PIN or passkey") before the server
+ever sees it.
 
 The RFCOMM socket uses `BT_SECURITY_LOW` to match the app's insecure socket;
 on a headless Pi Just Works pairing is the only workable option. See the
@@ -479,20 +493,23 @@ sudo /opt/goalstick/scripts/bt-diagnose.sh
 
 How the connection is meant to behave:
 
-- A stick that has WiFi listens all the time and stays discoverable, so the
-  app can scan for it and connect without the button. The button is needed
-  only to change WiFi.
-- A stick without WiFi (magenta blink) listens only in pairing mode: hold the
-  button 3 seconds until it blinks blue.
+- The stick listens all the time and stays discoverable, with or without
+  WiFi, so the app finds it and connects without the button. The app
+  remembers every stick it has connected to and reconnects by itself.
+- A stick without WiFi (magenta blink) takes its first network from the app
+  without the button. Changing WiFi later needs the button: hold it 3
+  seconds until it blinks blue.
 - The stick serves one phone at a time and hangs up on one that has been
   silent for 60 seconds. The app reopens the link on the next tap, so this is
   not visible; a second phone may have to wait up to a minute.
 - Entering pairing mode drops the app's connection (the pairing listener
-  replaces the everyday one). The app reconnects on the next request.
-- Never pair the stick from Android's Bluetooth settings. The app does not
-  bond; a bond made in settings makes later connections fail with "incorrect
-  PIN or passkey". Pairing mode clears bonds on the stick; also "Forget" the
-  stick on the phone.
+  replaces the everyday one). The app reconnects by itself within a few
+  seconds.
+- The stick cannot be paired from Android's Bluetooth settings: it refuses,
+  and removes any pairing left from before. If the phone still lists the
+  stick as paired, the app says so; "Forget" it in the phone's Bluetooth
+  settings, since Android will not connect while it holds a key the stick
+  no longer has.
 
 ```bash
 # Check Bluetooth status

@@ -3,13 +3,17 @@ Bluetooth RFCOMM (SPP) servers for the Android app.
 
 Two servers share one implementation:
 
+* `BluetoothCommandServer` - the everyday server. Runs whenever the service
+  is up, before WiFi is set up too, so the app can read config, change
+  team/delay and fire a test celebration. It accepts WiFi credentials only
+  while the stick has no WiFi at all (a new stick's first network).
 * `BluetoothServer` - pairing mode. Started by a physical button hold (or
-  `main.py --pair`). The adapter is made discoverable for a limited time and
-  WiFi credentials are accepted. This is the only path that can change WiFi.
-  Pairing is complete as soon as the app connects; nothing has to be sent.
-* `BluetoothCommandServer` - background mode. Runs while the service is up so
-  the app can read config, change team/delay and fire a test celebration.
-  WiFi changes are refused here.
+  `main.py --pair`); replaces the everyday server until the app disconnects.
+  WiFi credentials are accepted: this is the only way to change the WiFi of
+  a stick that already has one. Nothing has to be sent.
+
+"Pairing mode" is a historical name. Neither server pairs in the Bluetooth
+sense, and the adapter refuses pairing altogether (see `_set_scan_mode`).
 
 Wire protocol
 -------------
@@ -26,8 +30,8 @@ Transport security
 The sockets use BT_SECURITY_LOW to match the app's insecure RFCOMM socket:
 on a headless device Just Works pairing is the only option, and bonding has
 proven unreliable (see git history). Physical access to the button is the
-gate for WiFi changes; the background server limits itself to low-impact
-operations and validates everything it receives.
+gate for changing WiFi; otherwise the everyday server limits itself to
+low-impact operations and validates everything it receives.
 """
 
 import json
@@ -39,7 +43,7 @@ import subprocess
 import threading
 import time
 from dataclasses import dataclass
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple, Union
 
 from .config_store import ConfigStore, normalize_team_abbr, clamp_delay
 
@@ -157,12 +161,18 @@ class CommandHandler:
     """
 
     def __init__(self, led_controller=None, config_store: Optional[ConfigStore] = None,
-                 allow_wifi: bool = False,
-                 on_config_received: Optional[Callable[[ReceivedConfig], None]] = None):
+                 allow_wifi: Union[bool, Callable[[], bool]] = False,
+                 on_config_received: Optional[Callable[[ReceivedConfig], None]] = None,
+                 device_name: Optional[str] = None):
         self.led_controller = led_controller
         self.config_store = config_store or ConfigStore()
+        # A bool, or a callable for a permission that changes while a client
+        # is connected (a stick with no WiFi yet accepts its first network).
         self.allow_wifi = allow_wifi
         self.on_config_received = on_config_received
+        self.device_name = device_name
+        # True while a request is being handled (joining WiFi takes a while)
+        self.busy = False
         # -inf, not 0: time.monotonic() may itself be only seconds old.
         self._last_test_goal = float("-inf")
         self.last_received_config: Optional[ReceivedConfig] = None
@@ -185,12 +195,29 @@ class CommandHandler:
             pass
         return None
 
+    def wifi_allowed(self) -> bool:
+        """May this connection change WiFi right now?"""
+        allow = self.allow_wifi
+        try:
+            return bool(allow() if callable(allow) else allow)
+        except Exception:
+            log.exception("Could not decide whether WiFi may be changed - refusing")
+            return False
+
     def _current_config(self) -> dict:
+        from . import wifi_config
         config = self.config_store.load()
+        wifi = wifi_config.wifi_status()
         return {
+            "name": self.device_name or stick_name(),
             "team_abbr": config.team_abbr,
             "celebration_delay_seconds": config.celebration_delay_seconds,
             "ip_address": self._get_ip_address(),
+            # The app asks for WiFi first on a stick that has none, and
+            # explains the button when a change is not allowed.
+            "wifi_configured": wifi.configured,
+            "wifi_ssid": wifi.ssid,
+            "wifi_change_allowed": self.wifi_allowed(),
         }
 
     def _team_is_known(self, team: str) -> bool:
@@ -224,11 +251,14 @@ class CommandHandler:
             log.warning(f"Unknown message type: {msg_type!r}")
             return self._error("unknown type")
 
+        self.busy = True
         try:
             return handler(message)
         except Exception as e:
             log.exception(f"Error handling {msg_type} message")
             return self._error(f"internal error: {type(e).__name__}")
+        finally:
+            self.busy = False
 
     def _handle_ping(self, _message: dict) -> dict:
         return {"status": "ok", "type": "pong"}
@@ -284,7 +314,7 @@ class CommandHandler:
             log.info("Ignoring wifi_ssid without a password")
         if wants_wifi and not ssid:
             return self._error("wifi_ssid is required with wifi_password")
-        if wants_wifi and not self.allow_wifi:
+        if wants_wifi and not self.wifi_allowed():
             return self._error("wifi configuration requires pairing mode")
 
         if wants_wifi:
@@ -383,7 +413,12 @@ def _set_scan_mode(discoverable: bool) -> None:
         # servers here turn discoverable off themselves when they are done.
         _run_command(["bluetoothctl", "discoverable-timeout", "0"])
     _run_command(["bluetoothctl", "discoverable", "on" if discoverable else "off"])
-    _run_command(["bluetoothctl", "pairable", "on" if discoverable else "off"])
+    # Never pairable. The app does not pair: its connection asks for no
+    # bonding, which the kernel accepts regardless (hci_io_capa_request_evt).
+    # What this refuses is a pairing started from the phone's Bluetooth
+    # settings, whose stored key later locks that phone out ("incorrect PIN
+    # or passkey") as soon as either side loses it.
+    _run_command(["bluetoothctl", "pairable", "off"])
 
 
 def _adapter_ready(discoverable: bool) -> bool:
@@ -392,6 +427,22 @@ def _adapter_ready(discoverable: bool) -> bool:
     if not ok or "UP RUNNING" not in status or "PSCAN" not in status:
         return False
     return "ISCAN" in status or not discoverable
+
+
+STICK_NAME_PREFIX = "GoalStick"
+
+
+def stick_name() -> str:
+    """
+    The name this stick shows to phones: GoalStick-XXXX, from the last four
+    characters of its Bluetooth address. The app recognises a stick it has
+    never seen by the prefix, and sticks made from one image (same hostname)
+    still get different names.
+    """
+    address = _get_local_bluetooth_address()
+    if not address:
+        return STICK_NAME_PREFIX
+    return f"{STICK_NAME_PREFIX}-{address.replace(':', '')[-4:].upper()}"
 
 
 def _set_device_name(name: str) -> None:
@@ -564,7 +615,7 @@ class BluetoothServer:
     def __init__(self, config: BluetoothServerConfig = None, led_controller=None):
         self.config = config or BluetoothServerConfig()
         if self.config.device_name is None:
-            self.config.device_name = socket.gethostname()
+            self.config.device_name = stick_name()
         self.led_controller = led_controller
         self.paired = False
         self.last_received_config: Optional[ReceivedConfig] = None
@@ -664,6 +715,7 @@ class BluetoothServer:
             config_store=ConfigStore(),
             allow_wifi=True,
             on_config_received=self._on_config_received,
+            device_name=self.config.device_name,
         )
 
         try:
@@ -763,8 +815,11 @@ class BluetoothCommandServer:
 
     def __init__(self, led_controller=None, config_store: Optional[ConfigStore] = None,
                  channel: int = 1, discoverable: bool = True,
-                 on_config_changed: Optional[Callable[[], None]] = None):
+                 on_config_changed: Optional[Callable[[], None]] = None,
+                 device_name: Optional[str] = None):
         self.led_controller = led_controller
+        self.device_name = device_name
+        self._handler: Optional[CommandHandler] = None
         self.config_store = config_store or ConfigStore()
         self.channel = channel
         # Discoverable so the app can find the device without a button press.
@@ -786,8 +841,27 @@ class BluetoothCommandServer:
 
     def _prepare_adapter(self) -> None:
         _ensure_adapter_up()
+        # Before the stick becomes visible: a pairing left over from the
+        # phone's Bluetooth settings makes the controller reject that phone
+        # before our socket ever sees it.
+        clear_paired_devices()
+        if self.device_name is None:
+            self.device_name = stick_name()
+        _set_device_name(self.device_name)
+        if self._handler is not None:
+            self._handler.device_name = self.device_name
         _set_scan_mode(discoverable=self.discoverable)
         _register_sdp_service(self.channel)
+
+    @staticmethod
+    def _wifi_not_set_up() -> bool:
+        from . import wifi_config
+        return not wifi_config.is_wifi_configured()
+
+    def is_busy(self) -> bool:
+        """True while a request from the app is being handled."""
+        handler = self._handler
+        return bool(handler and handler.busy)
 
     def _listen_and_serve(self, handler: CommandHandler, stop: threading.Event) -> None:
         """One life of the listening socket. Returns or raises when it is no longer usable."""
@@ -848,12 +922,16 @@ class BluetoothCommandServer:
 
     def _run(self, stop: threading.Event) -> None:
         log.info("Background Bluetooth command server starting...")
+        # A stick with no WiFi cannot do anything, so its first network is
+        # accepted without the button. Changing it later needs pairing mode.
         handler = CommandHandler(
             led_controller=self.led_controller,
             config_store=self.config_store,
-            allow_wifi=False,
+            allow_wifi=self._wifi_not_set_up,
             on_config_received=self._config_received,
+            device_name=self.device_name,
         )
+        self._handler = handler
         while not stop.is_set():
             try:
                 self._listen_and_serve(handler, stop)

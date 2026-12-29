@@ -246,3 +246,49 @@ network={
         assert wc._derive_psk("Home", "goodpassword") == "e" * 64
         assert "goodpassword" not in seen["cmd"]
         assert seen["input"].strip() == "goodpassword"
+
+
+class TestWifiStatus:
+    """The network the stick is set up for, as shown in the app."""
+
+    def nmcli(self, monkeypatch, connections, ssids):
+        def run(cmd, **kwargs):
+            out = MagicMock(returncode=0, stdout="", stderr="")
+            if cmd[-2:] == ["connection", "show"]:
+                out.stdout = connections
+            elif "802-11-wireless.ssid" in cmd:
+                out.stdout = ssids[cmd[-1]] + "\n"
+            return out
+        monkeypatch.setattr(wc, "_nmcli_available", lambda: True)
+        monkeypatch.setattr(wc.subprocess, "run", run)
+
+    def test_no_wireless_profile_means_not_configured(self, monkeypatch):
+        self.nmcli(monkeypatch, "ethernet:no:1111\nloopback:yes:2222\n", {})
+        assert wc.wifi_status() == wc.WifiStatus(False, None)
+
+    def test_reports_the_network_name_not_the_profile_name(self, monkeypatch):
+        self.nmcli(monkeypatch, "802-11-wireless:yes:3333\n", {"3333": "Home"})
+        assert wc.wifi_status() == wc.WifiStatus(True, "Home")
+
+    def test_prefers_the_network_it_is_connected_to(self, monkeypatch):
+        self.nmcli(monkeypatch, "802-11-wireless:no:3333\n802-11-wireless:yes:4444\n",
+                   {"3333": "Old", "4444": "Current"})
+        assert wc.wifi_status().ssid == "Current"
+
+    def test_network_names_with_colons_survive(self, monkeypatch):
+        self.nmcli(monkeypatch, "802-11-wireless:yes:3333\n", {"3333": "Cafe\\: upstairs"})
+        assert wc.wifi_status().ssid == "Cafe: upstairs"
+
+    def test_configured_even_when_the_name_cannot_be_read(self, monkeypatch):
+        def run(cmd, **kwargs):
+            if "802-11-wireless.ssid" in cmd:
+                return MagicMock(returncode=10, stdout="", stderr="no such connection")
+            return MagicMock(returncode=0, stdout="802-11-wireless:yes:3333\n", stderr="")
+        monkeypatch.setattr(wc, "_nmcli_available", lambda: True)
+        monkeypatch.setattr(wc.subprocess, "run", run)
+        assert wc.wifi_status() == wc.WifiStatus(True, None)
+
+    def test_without_network_manager_falls_back_to_the_plain_check(self, monkeypatch):
+        monkeypatch.setattr(wc, "_nmcli_available", lambda: False)
+        monkeypatch.setattr(wc, "is_wifi_configured", lambda: True)
+        assert wc.wifi_status() == wc.WifiStatus(True, None)

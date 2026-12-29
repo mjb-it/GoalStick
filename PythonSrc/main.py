@@ -285,20 +285,30 @@ class Service:
     # Modes
     # ------------------------------------------------------------------
 
-    def wait_for_wifi_setup(self, poll_seconds: float = 5) -> None:
-        """No WiFi configured: blink magenta and wait for pairing to configure it."""
+    def wait_for_wifi_setup(self, poll_seconds: float = 5) -> bool:
+        """
+        No WiFi configured: blink magenta until the app has sent a network.
+
+        Returns True once WiFi is set up, False if the service is stopping.
+        The Bluetooth listener is already running and accepts a first
+        network without the button; the same process then carries on, so the
+        app's connection is not cut off.
+        """
         log.warning("WiFi not configured - waiting for Bluetooth setup")
         self.status_led.set_state(DeviceState.NO_WIFI_CONFIG)
         self.systemd_watchdog.set_status("Waiting for WiFi configuration")
-        self.setup_button_handler()
 
         while not self._stop_event.wait(poll_seconds):
-            # While the app is still connected the pairing server owes it a
-            # reply; restart only once pairing mode has finished.
-            if is_wifi_configured() and not self.pairing_in_progress:
-                log.info("WiFi now configured - restarting service to apply")
-                subprocess.run(["sudo", "systemctl", "restart", "goalstick"], capture_output=True)
-                return
+            # A profile exists from the moment a join is attempted and is
+            # removed again if it fails, so wait until nothing is in flight.
+            server = self.bt_command_server
+            if self.pairing_in_progress or (server and server.is_busy()):
+                continue
+            if is_wifi_configured():
+                log.info("WiFi now configured - starting normal operation")
+                self.status_led.set_state(DeviceState.OFF)
+                return True
+        return False
 
     def run(self) -> None:
         self.systemd_watchdog.start()
@@ -310,24 +320,26 @@ class Service:
         self.status_led.start()
 
         try:
-            if not is_wifi_configured():
-                self.wait_for_wifi_setup()
-                return
-
-            self.scheduler.set_status_led(self.status_led)
             self.setup_button_handler()
 
             # Before Bluetooth starts: this may restart bluetoothd
             apply_install_fixups()
 
-            # Background Bluetooth command server for app communication
+            # Bluetooth command server for the app. It runs before WiFi is
+            # set up too: that is how a new stick gets its first network.
             self.bt_command_server = BluetoothCommandServer(
                 led_controller=self.scheduler.led_controller,
                 config_store=self.scheduler.config_store,
                 on_config_changed=self._config_changed,
+                device_name=self.config.bluetooth_device_name,
             )
             self.bt_command_server.start()
             log.info("Background Bluetooth command server started")
+
+            if not is_wifi_configured() and not self.wait_for_wifi_setup():
+                return
+
+            self.scheduler.set_status_led(self.status_led)
 
             # Network watchdog: restarts WiFi, then reboots (with a cap) if offline
             def on_connectivity(connected: bool):

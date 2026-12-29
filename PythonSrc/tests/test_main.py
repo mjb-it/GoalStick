@@ -69,32 +69,61 @@ class TestFactoryReset:
 
 
 class TestWaitForWifiSetup:
-    def make(self, monkeypatch, service, configured):
+    def make(self, monkeypatch, service, configured=True):
         restarts = []
         monkeypatch.setattr(main.subprocess, "run", lambda cmd, **k: restarts.append(cmd) or MagicMock(returncode=0))
         monkeypatch.setattr(main, "is_wifi_configured", lambda: configured)
-        monkeypatch.setattr(service, "setup_button_handler", lambda: None)
         service.status_led = MagicMock()
+        service.bt_command_server = MagicMock()
+        service.bt_command_server.is_busy.return_value = False
         return restarts
 
-    def test_restarts_once_wifi_is_configured(self, monkeypatch, service):
-        restarts = self.make(monkeypatch, service, True)
-        service.wait_for_wifi_setup(poll_seconds=0.01)
-        assert restarts == [["sudo", "systemctl", "restart", "goalstick"]]
-
-    def test_does_not_restart_while_the_app_is_still_connected(self, monkeypatch, service):
-        # The pairing server saves WiFi and then still has to answer the
-        # app; restarting right away cuts that reply off.
-        restarts = self.make(monkeypatch, service, True)
-        service.pairing_in_progress = True
+    def waiting(self, service):
         thread = threading.Thread(target=service.wait_for_wifi_setup, kwargs={"poll_seconds": 0.01}, daemon=True)
         thread.start()
         thread.join(timeout=0.2)
-        assert thread.is_alive() and restarts == []
+        return thread
+
+    def test_carries_on_once_wifi_is_configured(self, monkeypatch, service):
+        # No service restart: that would cut off the app that just sent the
+        # network, and it is the same process that goes on to follow games.
+        restarts = self.make(monkeypatch, service)
+        assert service.wait_for_wifi_setup(poll_seconds=0.01) is True
+        assert restarts == []
+        service.status_led.set_state.assert_called_with(main.DeviceState.OFF)
+
+    def test_keeps_waiting_while_pairing_mode_is_running(self, monkeypatch, service):
+        self.make(monkeypatch, service)
+        service.pairing_in_progress = True
+        thread = self.waiting(service)
+        assert thread.is_alive()
         service.pairing_in_progress = False
         thread.join(timeout=2)
         assert not thread.is_alive()
-        assert len(restarts) == 1
+
+    def test_keeps_waiting_while_the_stick_is_still_joining_the_network(self, monkeypatch, service):
+        # The profile exists from the moment the join is attempted; if the
+        # password turns out to be wrong it is removed again.
+        self.make(monkeypatch, service)
+        service.bt_command_server.is_busy.return_value = True
+        thread = self.waiting(service)
+        assert thread.is_alive()
+        service.bt_command_server.is_busy.return_value = False
+        thread.join(timeout=2)
+        assert not thread.is_alive()
+
+    def test_gives_up_when_the_service_is_stopping(self, monkeypatch, service):
+        self.make(monkeypatch, service, configured=False)
+        thread = self.waiting(service)
+        assert thread.is_alive()
+        service._stop_event.set()
+        thread.join(timeout=2)
+        assert not thread.is_alive()
+
+    def test_reports_whether_wifi_arrived(self, monkeypatch, service):
+        self.make(monkeypatch, service, configured=False)
+        service._stop_event.set()
+        assert service.wait_for_wifi_setup(poll_seconds=0.01) is False
 
 
 class TestStartupGuard:
@@ -183,3 +212,45 @@ class TestRun:
         monkeypatch.setattr(main.time, "sleep", lambda s: None)
         service.run()
         assert order == ["fixups", "bluetooth"]
+
+
+class TestRunWithoutWifi:
+    """A stick that has never been set up must still be reachable from the app."""
+
+    @pytest.fixture
+    def started(self, monkeypatch, service):
+        order = []
+        scheduler = MagicMock()
+        scheduler.start.side_effect = lambda: order.append("scheduler")
+        monkeypatch.setattr(main, "apply_install_fixups", lambda: None)
+        monkeypatch.setattr(main, "StickCheckScheduler", lambda config: scheduler)
+        monkeypatch.setattr(main, "StatusLED", lambda: MagicMock())
+        monkeypatch.setattr(main, "BluetoothCommandServer",
+                            lambda **k: order.append("bluetooth") or MagicMock())
+        monkeypatch.setattr(main, "NetworkWatchdog", lambda **k: MagicMock())
+        monkeypatch.setattr(service, "setup_button_handler", lambda: order.append("button"))
+        monkeypatch.setattr(service.systemd_watchdog, "start", lambda: None)
+        monkeypatch.setattr(main.time, "sleep", lambda s: None)
+        monkeypatch.setattr(main, "is_wifi_configured", lambda: False)
+        return order
+
+    def test_bluetooth_listens_before_wifi_is_set_up(self, monkeypatch, service, started):
+        def wait(poll_seconds=5):
+            started.append("waiting")
+            return False
+        monkeypatch.setattr(service, "wait_for_wifi_setup", wait)
+        service.run()
+        assert started == ["button", "bluetooth", "waiting"]
+
+    def test_goes_on_to_follow_games_once_wifi_arrives(self, monkeypatch, service, started):
+        monkeypatch.setattr(service, "wait_for_wifi_setup", lambda poll_seconds=5: True)
+        service.run()
+        assert started == ["button", "bluetooth", "scheduler"]
+
+    def test_the_configured_name_reaches_the_listener(self, monkeypatch, service, started):
+        seen = {}
+        monkeypatch.setattr(main, "BluetoothCommandServer", lambda **k: seen.update(k) or MagicMock())
+        monkeypatch.setattr(service, "wait_for_wifi_setup", lambda poll_seconds=5: False)
+        service.config.bluetooth_device_name = "bench"
+        service.run()
+        assert seen["device_name"] == "bench"
