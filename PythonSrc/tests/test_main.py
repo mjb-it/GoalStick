@@ -12,11 +12,7 @@ from StickCheck import SchedulerConfig
 
 @pytest.fixture
 def service(monkeypatch):
-    svc = main.Service(SchedulerConfig())
-    svc.clock = 1000.0
-    monkeypatch.setattr(svc, "_now", lambda: svc.clock)
-    svc.service_start_time = svc.clock
-    return svc
+    return main.Service(SchedulerConfig())
 
 
 @pytest.fixture
@@ -28,11 +24,10 @@ def resets(monkeypatch):
 
 
 class FakeLights:
-    """Stands in for the status LED and records the timers the service starts."""
+    """Stands in for the status LED."""
 
     def __init__(self):
         self.state = main.DeviceState.OFF
-        self.timers = []
 
     def set_state(self, state):
         self.state = state
@@ -42,121 +37,102 @@ class FakeLights:
 
 
 @pytest.fixture
-def lights(service, monkeypatch):
+def lights(service):
     fake = FakeLights()
     service.status_led = fake
-
-    class Timer:
-        def __init__(self, seconds, function):
-            fake.timers.append((seconds, function))
-            self.daemon = False
-
-        def start(self):
-            pass
-
-    monkeypatch.setattr(main.threading, "Timer", Timer)
     return fake
 
 
 class TestFactoryReset:
-    def test_blocked_shortly_after_start(self, service, resets):
-        service.clock += 5
-        service._on_factory_reset()
-        service._on_factory_reset()
+    """One hold: yellow at 5 seconds, red at 10, the reset starts on letting go."""
+
+    def test_warning_blinks_yellow(self, service, resets, lights):
+        service._on_reset_warning()
+        assert lights.state == main.DeviceState.RESET_WARNING
         assert resets == []
 
-    def test_first_long_hold_only_arms(self, service, resets):
-        service.clock += 120
-        service._on_factory_reset()
+    def test_ready_blinks_red(self, service, resets, lights):
+        service._on_reset_warning()
+        service._on_reset_ready()
+        assert lights.state == main.DeviceState.RESET_READY
         assert resets == []
 
-    def test_second_long_hold_soon_after_resets(self, service, resets):
-        service.clock += 120
+    def test_letting_go_resets_and_reboots(self, service, resets, lights, monkeypatch):
+        commands = []
+        monkeypatch.setattr(main.subprocess, "run", lambda cmd, **k: commands.append(cmd) or MagicMock(returncode=0))
+        service._on_reset_warning()
+        service._on_reset_ready()
         service._on_factory_reset()
-        service.clock += 20
+        assert resets == [1]
+        assert commands == [["sudo", "reboot"]]
+
+    def test_no_waiting_period_after_the_service_starts(self, service, resets):
+        # A reset attempted 45 seconds after a restart used to be ignored
+        # without any sign, which reads as a broken button.
         service._on_factory_reset()
         assert resets == [1]
 
-    def test_arming_expires(self, service, resets):
-        # A bumped button in October must not leave the stick one long
-        # press away from a wipe in March.
-        service.clock += 120
+    def test_the_reset_shows_its_own_light_not_the_blink(self, service, lights, monkeypatch):
+        seen = []
+        monkeypatch.setattr(main, "factory_reset", lambda led_controller=None: seen.append(lights.state) or True)
+        monkeypatch.setattr(main.subprocess, "run", lambda *a, **k: MagicMock(returncode=0))
+        service._on_reset_warning()
+        service._on_reset_ready()
         service._on_factory_reset()
-        service.clock += main.FACTORY_RESET_ARM_SECONDS + 1
-        service._on_factory_reset()
-        assert resets == []
-        service.clock += 20
-        service._on_factory_reset()
-        assert resets == [1]
+        assert seen == [main.DeviceState.OFF]
 
-    def test_armed_reset_shows_on_the_lights(self, service, resets, lights):
-        # Without a signal there is no telling a stick that is waiting for
-        # the second hold from one that ignored the first.
-        service.clock += 120
-        service._on_factory_reset()
-        assert lights.state == main.DeviceState.RESET_ARMED
-
-    def test_lights_go_back_when_the_arming_lapses(self, service, resets, lights):
+    def test_backing_out_puts_the_lights_back(self, service, resets, lights):
         lights.state = main.DeviceState.NO_NETWORK
-        service.clock += 120
-        service._on_factory_reset()
-        seconds, lapse = lights.timers[-1]
-        assert seconds == main.FACTORY_RESET_ARM_SECONDS
-
-        service.clock += seconds + 1
-        lapse()
-
+        service._on_reset_warning()
+        service._on_reset_cancelled()
         assert lights.state == main.DeviceState.NO_NETWORK
         assert resets == []
 
-    def test_an_old_timer_does_not_cancel_a_newer_arming(self, service, resets, lights):
-        service.clock += 120
-        service._on_factory_reset()
-        _, first_lapse = lights.timers[-1]
-        service.clock += main.FACTORY_RESET_ARM_SECONDS + 1
-        service._on_factory_reset()          # armed again, later
-
-        service.clock += 5
-        first_lapse()                        # the first arming's timer fires late
-
-        assert lights.state == main.DeviceState.RESET_ARMED
-
-    def test_network_coming_back_while_armed_is_not_forgotten(self, service, resets, lights):
-        # The light was blinking red for "no network" when the button was
-        # held. The network returns during the minute: afterwards the light
-        # must not go back to blinking red.
-        lights.state = main.DeviceState.NO_NETWORK
-        service.clock += 120
-        service._on_factory_reset()
-        _, lapse = lights.timers[-1]
-
-        service._on_connectivity(True)
-        assert lights.state == main.DeviceState.RESET_ARMED
-
-        service.clock += main.FACTORY_RESET_ARM_SECONDS + 1
-        lapse()
+    def test_backing_out_after_red_puts_the_lights_back(self, service, resets, lights):
+        service._on_reset_warning()
+        service._on_reset_ready()
+        service._on_reset_cancelled()
         assert lights.state == main.DeviceState.OFF
 
-    def test_network_dropping_while_armed_shows_afterwards(self, service, resets, lights):
-        service.clock += 120
+    def test_a_failed_reset_puts_the_lights_back(self, service, lights, monkeypatch):
+        monkeypatch.setattr(main, "factory_reset", lambda led_controller=None: False)
+        reboots = []
+        monkeypatch.setattr(main.subprocess, "run", lambda *a, **k: reboots.append(1))
+        lights.state = main.DeviceState.NO_NETWORK
+        service._on_reset_warning()
+        service._on_reset_ready()
         service._on_factory_reset()
-        _, lapse = lights.timers[-1]
-
-        service._on_connectivity(False)
-        assert lights.state == main.DeviceState.RESET_ARMED
-
-        service.clock += main.FACTORY_RESET_ARM_SECONDS + 1
-        lapse()
+        assert reboots == []
         assert lights.state == main.DeviceState.NO_NETWORK
 
-    def test_uptime_guard_ignores_wall_clock_steps(self, monkeypatch, resets):
-        # No RTC: the wall clock jumps forward by months when NTP syncs,
-        # which must not look like 60 s of uptime.
-        monkeypatch.setattr(main.time, "time", lambda: 2_000_000_000.0)
-        svc = main.Service(SchedulerConfig())
-        svc._on_factory_reset()
-        svc._on_factory_reset()
-        assert resets == []
+    def test_network_coming_back_during_the_hold_is_not_forgotten(self, service, resets, lights):
+        # The lights were blinking red for "no network" when the button went
+        # down. The network returns during the hold: after backing out they
+        # must not go back to blinking red.
+        lights.state = main.DeviceState.NO_NETWORK
+        service._on_reset_warning()
+        service._on_connectivity(True)
+        assert lights.state == main.DeviceState.RESET_WARNING
+        service._on_reset_cancelled()
+        assert lights.state == main.DeviceState.OFF
+
+    def test_network_dropping_during_the_hold_shows_afterwards(self, service, resets, lights):
+        service._on_reset_warning()
+        service._on_reset_ready()
+        service._on_connectivity(False)
+        assert lights.state == main.DeviceState.RESET_READY
+        service._on_reset_cancelled()
+        assert lights.state == main.DeviceState.NO_NETWORK
+
+    def test_the_button_is_wired_to_all_four_steps(self, service, monkeypatch):
+        handler = MagicMock()
+        handler.start.return_value = True
+        monkeypatch.setattr(main, "ButtonHandler", lambda config: handler)
+        service.setup_button_handler()
+        handler.set_on_warning.assert_called_once_with(service._on_reset_warning)
+        handler.set_on_ready.assert_called_once_with(service._on_reset_ready)
+        handler.set_on_cancel.assert_called_once_with(service._on_reset_cancelled)
+        handler.set_on_confirm.assert_called_once_with(service._on_factory_reset)
 
 
 class TestWaitForWifiSetup:

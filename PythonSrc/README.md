@@ -44,9 +44,13 @@ Python service for monitoring NHL games and triggering LED celebrations on a Ras
 | GPIO 17        | Button (one side) |
 | GND            | Button (other side) |
 
-- **Hold 10 seconds, release, hold 10 seconds again within a minute**:
-  factory reset (clears WiFi, Bluetooth, config). The strip blinks white
-  after the first hold for as long as the second one is being waited for.
+- **Hold 10 seconds, then let go**: factory reset (clears WiFi, Bluetooth,
+  config). The strip blinks yellow from 5 seconds as a warning and red from
+  10 seconds; the reset starts when the button is let go while it is red.
+- Letting go while it is yellow does nothing, and so does holding on for
+  30 seconds or more.
+- A button that is already down when the service starts is ignored until it
+  has been let go once.
 
 The button does nothing else. Connecting the app and changing WiFi do not
 need it.
@@ -62,7 +66,8 @@ The LED strip is used for status indication. No separate status LED needed.
 | Off | - | Normal operation |
 | Yellow | Solid | Booting |
 | Magenta | Slow blink | WiFi not configured - open the app, it asks for the network |
-| White | Fast blink | Factory reset armed - hold the button 10 seconds again to wipe the stick |
+| Yellow | Fast blink | Button held 5 seconds - keep holding to factory reset, let go to cancel |
+| Red | Fast blink (button held) | Button held 10 seconds - letting go wipes the stick |
 | Cyan | Slow blink | Updating |
 | Red | Solid | Error |
 | Red | Fast blink | No network connectivity (after two failed checks in a row, a minute apart) |
@@ -306,8 +311,8 @@ Safeguards:
 - **Clock**: at start the scheduler waits up to 90s for NTP (the Pi has no
   battery clock, so until then "today" may be the wrong day). Long sleeps are
   taken in chunks, and if the wall clock moves by more than 2 minutes
-  against the monotonic clock the day is planned again. Button holds and the
-  factory-reset uptime guard are timed with the monotonic clock.
+  against the monotonic clock the day is planned again. Button holds are
+  timed with the monotonic clock.
 - **Schedule lookups**: if the NHL schedule cannot be fetched, the lookup is
   retried (15s, doubling to 5 minutes) until it works. Only an answer that
   says there is no game is treated as "no game today".
@@ -331,8 +336,9 @@ Safeguards:
   is written beside the current one and activated, and the old profile is
   removed only once the new one has connected. A wrong password leaves the
   stick on the network it had.
-- **Factory reset** needs two long holds within 60s; a single long hold
-  disarms itself.
+- **Factory reset** happens only when the button is let go after a 10s
+  hold: a button stuck down never resets, one already down at start is
+  ignored, and a hold of 30s or more backs out.
 - **Network watchdog**: after 5 minutes offline the WiFi interface is
   restarted; after 15 minutes the Pi reboots, at most 3 times in a row
   without connectivity returning. Connectivity is probed with ping and a TCP

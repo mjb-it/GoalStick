@@ -27,7 +27,8 @@ class DeviceState(Enum):
     """Device states with corresponding LED strip colors."""
     OFF = "off"                   # LED off - normal operation
     BOOTING = "booting"           # Yellow - starting up
-    RESET_ARMED = "reset_armed"   # White fast blink - hold again to factory reset
+    RESET_WARNING = "reset_warning"  # Yellow fast blink - button held 5 s, keep holding to reset
+    RESET_READY = "reset_ready"      # Red fast blink - held 10 s, letting go resets
     ERROR = "error"               # Red solid - error state
     NO_NETWORK = "no_network"     # Red blink - no network connectivity
     NO_WIFI_CONFIG = "no_wifi"    # Magenta blink - WiFi not configured
@@ -63,8 +64,10 @@ class StatusLED:
     STATE_PATTERNS = {
         DeviceState.OFF:              ("off", "solid"),
         DeviceState.BOOTING:          ("yellow", "solid"),
-        # Not red: solid red is an error and blinking red is "no network".
-        DeviceState.RESET_ARMED:      ("white", "fast_blink"),
+        # Same red blink as "no network", but it only follows the yellow
+        # warning while the button is held, so it cannot be mistaken for it.
+        DeviceState.RESET_WARNING:    ("yellow", "fast_blink"),
+        DeviceState.RESET_READY:      ("red", "fast_blink"),
         DeviceState.ERROR:            ("red", "solid"),
         DeviceState.NO_NETWORK:       ("red", "fast_blink"),
         DeviceState.NO_WIFI_CONFIG:   ("magenta", "slow_blink"),

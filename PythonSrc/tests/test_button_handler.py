@@ -13,19 +13,20 @@ class TestButtonConfig:
     def test_default_values(self):
         config = ButtonConfig()
         assert config.gpio_pin == 17
-        assert config.long_hold_time == 10.0
+        assert config.warn_time == 5.0
+        assert config.reset_time == 10.0
         assert config.debounce_time == 0.05
         assert config.pull_up is True
     
     def test_custom_values(self):
         config = ButtonConfig(
             gpio_pin=22,
-            long_hold_time=5.0,
+            reset_time=6.0,
             debounce_time=0.1,
             pull_up=False
         )
         assert config.gpio_pin == 22
-        assert config.long_hold_time == 5.0
+        assert config.reset_time == 6.0
         assert config.debounce_time == 0.1
         assert config.pull_up is False
 
@@ -137,10 +138,12 @@ class TestHoldTiming:
         jumping = iter(range(0, 10**9, 100000))
         monkeypatch.setattr(bh.time, "time", lambda: float(next(jumping)))
 
-        handler = ButtonHandler(ButtonConfig(long_hold_time=60, debounce_time=0.005))
-        monkeypatch.setattr(handler, "_is_button_pressed", lambda: True)
+        handler = ButtonHandler(ButtonConfig(warn_time=30, reset_time=60, debounce_time=0.005))
+        pressed = iter([False] + [True] * 10**6)     # a press that starts after the monitor does
+        monkeypatch.setattr(handler, "_is_button_pressed", lambda: next(pressed))
         fired = []
-        handler.set_on_long_hold(lambda: fired.append("long"))
+        handler.set_on_warning(lambda: fired.append("warning"))
+        handler.set_on_ready(lambda: fired.append("ready"))
 
         handler._running = True
         thread = threading.Thread(target=handler._monitor_loop, daemon=True)
@@ -151,49 +154,106 @@ class TestHoldTiming:
         assert fired == []
 
 
-class TestTheButtonHasOneJob:
-    """The button only resets the stick; a shorter hold used to start pairing mode."""
+class TestResetHold:
+    """
+    One hold resets the stick: yellow at 5 seconds as a warning, red at 10
+    seconds, and the reset starts when the button is let go.
+    """
 
     @staticmethod
-    def hold(handler, seconds):
-        import threading
-        import time as real_time
-        pressed = [True]
-        handler._is_button_pressed = lambda: pressed[0]
-        handler._running = True
-        thread = threading.Thread(target=handler._monitor_loop, daemon=True)
-        thread.start()
-        real_time.sleep(seconds)
-        pressed[0] = False
-        real_time.sleep(0.05)
-        handler._running = False
-        thread.join(timeout=1)
+    def handler():
+        h = ButtonHandler(ButtonConfig())
+        h.events = []
+        h.set_on_warning(lambda: h.events.append("warning"))
+        h.set_on_ready(lambda: h.events.append("ready"))
+        h.set_on_cancel(lambda: h.events.append("cancel"))
+        h.set_on_confirm(lambda: h.events.append("reset"))
+        h._step(False, 0.0)          # the button is up when the monitor starts
+        return h
 
-    def test_a_hold_shorter_than_the_reset_hold_does_nothing(self, caplog, monkeypatch):
-        import StickCheck.button_handler as bh
-        # Each look at the clock is a quarter second later, up to 8 seconds:
-        # past the old 3 second pairing hold, short of the 10 second reset.
-        ticks = iter(min(i * 0.25, 8.0) for i in range(10**6))
-        monkeypatch.setattr(bh.time, "monotonic", lambda: next(ticks))
-        handler = ButtonHandler(ButtonConfig(debounce_time=0.002))
-        fired = []
-        handler.set_on_long_hold(lambda: fired.append("reset"))
+    @staticmethod
+    def hold(h, start, seconds, step=0.25):
+        """Hold the button from `start` for `seconds`, then let go."""
+        t = start
+        while t < start + seconds:
+            h._step(True, t)
+            t += step
+        h._step(True, start + seconds)
+        h._step(False, start + seconds + step)
+        if h._confirm_thread is not None:       # the reset runs on its own thread
+            h._confirm_thread.join(timeout=2)
 
-        with caplog.at_level("INFO"):
-            self.hold(handler, 0.2)
+    def test_nothing_happens_before_five_seconds(self):
+        h = self.handler()
+        self.hold(h, 1.0, 4.5)
+        assert h.events == []
 
-        assert fired == []
-        assert "triggering" not in caplog.text
+    def test_warning_at_five_seconds(self):
+        h = self.handler()
+        h._step(True, 1.0)
+        h._step(True, 5.9)
+        assert h.events == []
+        h._step(True, 6.0)
+        assert h.events == ["warning"]
 
-    def test_the_reset_hold_fires_once(self):
-        handler = ButtonHandler(ButtonConfig(long_hold_time=0.05, debounce_time=0.005))
-        fired = []
-        handler.set_on_long_hold(lambda: fired.append("reset"))
+    def test_letting_go_during_the_warning_cancels(self):
+        h = self.handler()
+        self.hold(h, 1.0, 7.0)
+        assert h.events == ["warning", "cancel"]
 
-        self.hold(handler, 0.25)
+    def test_ready_at_ten_seconds_but_no_reset_while_held(self):
+        h = self.handler()
+        h._step(True, 1.0)
+        h._step(True, 6.0)
+        h._step(True, 11.0)
+        h._step(True, 15.0)
+        assert h.events == ["warning", "ready"]
 
-        assert fired == ["reset"]
+    def test_letting_go_after_ten_seconds_resets(self):
+        h = self.handler()
+        self.hold(h, 1.0, 10.5)
+        assert h.events == ["warning", "ready", "reset"]
 
-    def test_there_is_no_shorter_hold_to_configure(self):
-        assert not hasattr(ButtonConfig(), "hold_time")
-        assert not hasattr(ButtonHandler(), "set_on_hold")
+    def test_each_stage_fires_once(self):
+        h = self.handler()
+        self.hold(h, 1.0, 12.0, step=0.05)
+        assert h.events == ["warning", "ready", "reset"]
+
+    def test_holding_on_far_too_long_backs_out(self):
+        # Something leaning on the button, or a change of mind: there has
+        # to be a way out that is not a wipe.
+        h = self.handler()
+        self.hold(h, 1.0, h.config.cancel_time + 1)
+        assert h.events == ["warning", "ready", "cancel"]
+
+    def test_a_new_hold_after_backing_out_works(self):
+        h = self.handler()
+        self.hold(h, 1.0, 7.0)
+        self.hold(h, 20.0, 10.5)
+        assert h.events == ["warning", "cancel", "warning", "ready", "reset"]
+
+    def test_a_button_already_down_at_start_is_ignored(self):
+        # Packed in a box with the button pressed, or a shorted wire: being
+        # let go later must not wipe the stick.
+        h = ButtonHandler(ButtonConfig())
+        events = []
+        for setter in (h.set_on_warning, h.set_on_ready, h.set_on_cancel, h.set_on_confirm):
+            setter(lambda: events.append("x"))
+        h._step(True, 0.0)
+        h._step(True, 6.0)
+        h._step(True, 12.0)
+        h._step(False, 12.5)
+        assert events == []
+
+    def test_a_real_press_after_that_still_works(self):
+        h = ButtonHandler(ButtonConfig())
+        events = []
+        h.set_on_confirm(lambda: events.append("reset"))
+        h._step(True, 0.0)
+        h._step(False, 3.0)
+        self.hold(h, 4.0, 10.5)
+        assert events == ["reset"]
+
+    def test_the_two_hold_api_is_gone(self):
+        assert not hasattr(ButtonHandler(), "set_on_long_hold")
+        assert not hasattr(ButtonConfig(), "long_hold_time")

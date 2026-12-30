@@ -226,8 +226,10 @@ Example: `C:FFFFFF,002D62,E51937\n` (Washington Capitals colors)
 | GPIO 17 | Pin 1 (uses internal pull-up) |
 | GND | Pin 2 |
 
-The button only resets the stick: hold 10 seconds (the strip blinks white),
-release, and hold 10 seconds again within a minute. Nothing else needs it;
+The button only resets the stick: hold it down. After 5 seconds the strip
+blinks yellow as a warning; after 10 it blinks red, and letting go then
+resets the stick. Letting go while it is still yellow does nothing. Nothing
+else needs the button;
 the app connects and changes WiFi without it.
 
 ## Hardware Protection

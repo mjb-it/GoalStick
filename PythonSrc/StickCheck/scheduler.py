@@ -102,7 +102,8 @@ class SchedulerConfig:
     bluetooth_device_name: str = None  # None: GoalStick-XXXX from the Bluetooth address
     # Button settings
     button_pin: int = 17  # BCM GPIO pin of the button
-    factory_reset_hold_time: float = 10.0  # Seconds to hold for factory reset
+    factory_reset_warning_time: float = 5.0  # Seconds held before the yellow warning
+    factory_reset_hold_time: float = 10.0  # Seconds held before letting go resets
     # ESP32 reset settings
     esp32_reset_pin: int = 27  # BCM GPIO pin connected to ESP32 EN pin
     esp32_reset_retries: int = 2  # Number of reset attempts before giving up

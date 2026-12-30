@@ -48,12 +48,8 @@ from StickCheck import (
 )
 from StickCheck.auto_update import apply_install_fixups, mark_update_healthy
 
-# Factory reset is ignored for this long after start so a stuck button or a
-# floating GPIO pin during boot cannot wipe the device.
-FACTORY_RESET_MIN_UPTIME = 60
-# The first long hold arms factory reset; the second must follow within this
-# long or the arming lapses.
-FACTORY_RESET_ARM_SECONDS = 60
+# The lights while the button is being held for a factory reset
+RESET_STATES = (DeviceState.RESET_WARNING, DeviceState.RESET_READY)
 # An auto-update is confirmed good once the service has stayed up this long
 # (until then update_guard counts starts and rolls back after a few).
 UPDATE_CONFIRM_SECONDS = 300
@@ -114,17 +110,11 @@ class Service:
         # The watchdog is fed only while is_healthy() holds, so a hung
         # scheduler gets the service restarted.
         self.systemd_watchdog = SystemdWatchdog(health_check=self.is_healthy)
-        self._factory_reset_armed_at: Optional[float] = None
-        self._state_before_arming: Optional[DeviceState] = None
-        self.service_start_time = self._now()
+        # What the lights showed before a reset hold took them over
+        self._state_before_reset: Optional[DeviceState] = None
         self._stop_event = threading.Event()
         self._shutdown_lock = threading.Lock()
         self._shut_down = False
-
-    def _now(self) -> float:
-        # Monotonic: this device has no RTC, so the wall clock jumps when
-        # NTP first syncs.
-        return time.monotonic()
 
     def is_healthy(self) -> bool:
         scheduler = self.scheduler
@@ -181,57 +171,51 @@ class Service:
     # Button
     # ------------------------------------------------------------------
 
+    def _on_reset_warning(self) -> None:
+        """Button held 5 s: blink yellow. Letting go now does nothing."""
+        self._show_reset_state(DeviceState.RESET_WARNING)
+
+    def _on_reset_ready(self) -> None:
+        """Button held 10 s: blink red. Letting go now resets."""
+        self._show_reset_state(DeviceState.RESET_READY)
+
+    def _show_reset_state(self, state: DeviceState) -> None:
+        if not self.status_led:
+            return
+        current = self.status_led.get_state()
+        if current not in RESET_STATES:
+            self._state_before_reset = current
+        self.status_led.set_state(state)
+
+    def _on_reset_cancelled(self) -> None:
+        """The hold ended without a reset: show what the lights showed before."""
+        if self.status_led and self.status_led.get_state() in RESET_STATES:
+            self.status_led.set_state(self._state_before_reset or DeviceState.OFF)
+
     def _on_factory_reset(self) -> None:
-        now = self._now()
-        elapsed_since_start = now - self.service_start_time
-        if elapsed_since_start < FACTORY_RESET_MIN_UPTIME:
-            log.warning(f"Factory reset blocked - service started only {elapsed_since_start:.1f}s ago "
-                        f"(minimum {FACTORY_RESET_MIN_UPTIME}s required)")
-            return
-
-        armed_at = self._factory_reset_armed_at
-        if armed_at is None or now - armed_at > FACTORY_RESET_ARM_SECONDS:
-            log.warning("Factory reset armed")
-            log.warning(f"Release the button and hold it again within {FACTORY_RESET_ARM_SECONDS}s to confirm")
-            self._arm_factory_reset(now)
-            return
-        self._factory_reset_armed_at = None
-
-        log.warning("Button held (10s) - initiating FACTORY RESET...")
+        """The button was let go after the full hold."""
+        log.warning("Factory reset confirmed - wiping WiFi, Bluetooth and settings...")
+        previous = self._state_before_reset or DeviceState.OFF
+        if self.status_led:
+            # The reset shows its own red; keep the blink out of its way.
+            if self.status_led.get_state() not in RESET_STATES:
+                previous = self.status_led.get_state()
+            self.status_led.set_state(DeviceState.OFF)
         led = self.scheduler.led_controller if self.scheduler else None
         if factory_reset(led_controller=led):
             log.info("Factory reset complete - rebooting...")
             subprocess.run(["sudo", "reboot"], capture_output=True)
         else:
             log.error("Factory reset failed")
-
-    def _arm_factory_reset(self, now: float) -> None:
-        """Remember the first hold and show on the lights that a second one resets."""
-        self._factory_reset_armed_at = now
-        if self.status_led:
-            state = self.status_led.get_state()
-            if state != DeviceState.RESET_ARMED:
-                self._state_before_arming = state
-            self.status_led.set_state(DeviceState.RESET_ARMED)
-        timer = threading.Timer(FACTORY_RESET_ARM_SECONDS, lambda: self._factory_reset_lapsed(now))
-        timer.daemon = True
-        timer.start()
-
-    def _factory_reset_lapsed(self, armed_at: float) -> None:
-        """The second hold did not come: stop signalling. A later arming is left alone."""
-        if self._factory_reset_armed_at != armed_at:
-            return
-        self._factory_reset_armed_at = None
-        log.info("Factory reset was not confirmed - no longer armed")
-        if self.status_led and self.status_led.get_state() == DeviceState.RESET_ARMED:
-            self.status_led.set_state(self._state_before_arming or DeviceState.OFF)
+            if self.status_led:
+                self.status_led.set_state(previous)
 
     def _on_connectivity(self, connected: bool) -> None:
-        """Blink red while offline. An armed reset keeps the lights until it is over."""
+        """Blink red while offline. A reset hold keeps the lights until it is over."""
         if not self.status_led:
             return
-        armed = self.status_led.get_state() == DeviceState.RESET_ARMED
-        shown = self._state_before_arming if armed else self.status_led.get_state()
+        armed = self.status_led.get_state() in RESET_STATES
+        shown = self._state_before_reset if armed else self.status_led.get_state()
         if connected:
             if shown != DeviceState.NO_NETWORK:
                 return
@@ -239,14 +223,15 @@ class Service:
         else:
             shown = DeviceState.NO_NETWORK
         if armed:
-            self._state_before_arming = shown
+            self._state_before_reset = shown
         else:
             self.status_led.set_state(shown)
 
     def setup_button_handler(self):
         btn_config = ButtonConfig(
             gpio_pin=self.config.button_pin,
-            long_hold_time=self.config.factory_reset_hold_time
+            warn_time=self.config.factory_reset_warning_time,
+            reset_time=self.config.factory_reset_hold_time,
         )
         handler = ButtonHandler(config=btn_config)
 
@@ -258,18 +243,21 @@ class Service:
             if GPIO.input(self.config.button_pin) == GPIO.LOW:
                 log.warning(f"WARNING: Button on GPIO {self.config.button_pin} is PRESSED at startup!")
                 log.warning("This may indicate a stuck button or floating GPIO pin.")
-                log.warning(f"Factory reset is DISABLED for {FACTORY_RESET_MIN_UPTIME} seconds to prevent accidental reset.")
+                log.warning("It is ignored until it has been seen released.")
             else:
                 log.info(f"Button on GPIO {self.config.button_pin} is in normal state (released)")
         except Exception as e:
             log.debug(f"Could not check initial button state: {e}")
 
-        handler.set_on_long_hold(self._on_factory_reset)
+        handler.set_on_warning(self._on_reset_warning)
+        handler.set_on_ready(self._on_reset_ready)
+        handler.set_on_cancel(self._on_reset_cancelled)
+        handler.set_on_confirm(self._on_factory_reset)
 
         if handler.start():
             log.info(f"Button handler started on GPIO {self.config.button_pin}")
-            log.info(f"  - Hold {self.config.factory_reset_hold_time}s, release, hold again for factory reset")
-            log.info(f"  - Factory reset requires {FACTORY_RESET_MIN_UPTIME}s uptime")
+            log.info(f"  - Hold {self.config.factory_reset_hold_time}s (yellow at "
+                     f"{self.config.factory_reset_warning_time}s, then red) and let go for factory reset")
             self.button_handler = handler
         else:
             log.warning("Button handler could not start - factory reset by button is unavailable")
