@@ -79,7 +79,9 @@ def is_wifi_configured() -> bool:
         True if WiFi credentials are configured, False otherwise
     """
     try:
-        # Check NetworkManager first
+        # Where NetworkManager runs, its profiles are the whole answer. It
+        # does not read wpa_supplicant.conf, and a stick that once used that
+        # file keeps it: counting it made a factory-reset stick look set up.
         if _nmcli_available():
             result = subprocess.run(
                 ["nmcli", "-t", "-f", "TYPE,NAME", "connection", "show"],
@@ -88,11 +90,10 @@ def is_wifi_configured() -> bool:
                 timeout=10,
             )
             if result.returncode == 0:
-                for line in result.stdout.strip().split('\n'):
-                    if line.startswith('802-11-wireless:'):
-                        return True
+                return any(line.startswith('802-11-wireless:')
+                           for line in result.stdout.strip().split('\n'))
 
-        # Fall back to checking wpa_supplicant.conf
+        # No NetworkManager (or it cannot answer): check wpa_supplicant.conf
         for conf in (WPA_SUPPLICANT_CONF, WPA_SUPPLICANT_CONF_ALT):
             if conf.exists():
                 content = conf.read_text()

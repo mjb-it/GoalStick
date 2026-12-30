@@ -292,3 +292,44 @@ class TestWifiStatus:
         monkeypatch.setattr(wc, "_nmcli_available", lambda: False)
         monkeypatch.setattr(wc, "is_wifi_configured", lambda: True)
         assert wc.wifi_status() == wc.WifiStatus(True, None)
+
+
+class TestLeftoverWpaSupplicantFile:
+    """
+    A stick that once used wpa_supplicant keeps /etc/wpa_supplicant/
+    wpa_supplicant.conf with its old network in it. NetworkManager does not
+    read that file, so it must not make a stick without WiFi look set up:
+    after a factory reset such a stick never asked for a network.
+    """
+
+    LEFTOVER = 'country=US\n\nnetwork={\n\tssid="Old"\n\tpsk=abc\n}\n'
+
+    @pytest.fixture
+    def leftover(self, monkeypatch, tmp_path):
+        conf = tmp_path / "wpa_supplicant.conf"
+        conf.write_text(self.LEFTOVER)
+        monkeypatch.setattr(wc, "WPA_SUPPLICANT_CONF", conf)
+        monkeypatch.setattr(wc, "WPA_SUPPLICANT_CONF_ALT", tmp_path / "none.conf")
+        return conf
+
+    @staticmethod
+    def nmcli(monkeypatch, stdout, returncode=0):
+        monkeypatch.setattr(wc, "_nmcli_available", lambda: True)
+        monkeypatch.setattr(wc.subprocess, "run",
+                            lambda cmd, **kw: MagicMock(returncode=returncode, stdout=stdout, stderr=""))
+
+    def test_networkmanager_without_a_wifi_profile_means_not_configured(self, monkeypatch, leftover):
+        self.nmcli(monkeypatch, "802-3-ethernet:netplan-eth0\nloopback:lo\n")
+        assert wc.is_wifi_configured() is False
+
+    def test_the_app_is_told_the_stick_has_no_wifi(self, monkeypatch, leftover):
+        self.nmcli(monkeypatch, "802-3-ethernet:no:1111\n")
+        assert wc.wifi_status() == wc.WifiStatus(False, None)
+
+    def test_the_file_still_counts_on_a_system_without_networkmanager(self, monkeypatch, leftover):
+        monkeypatch.setattr(wc, "_nmcli_available", lambda: False)
+        assert wc.is_wifi_configured() is True
+
+    def test_the_file_still_counts_when_networkmanager_cannot_answer(self, monkeypatch, leftover):
+        self.nmcli(monkeypatch, "", returncode=8)
+        assert wc.is_wifi_configured() is True

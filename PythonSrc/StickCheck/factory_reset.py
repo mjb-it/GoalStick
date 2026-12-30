@@ -134,6 +134,11 @@ def _clear_wifi_config() -> bool:
                         timeout=10
                     )
 
+            # NetworkManager ignores wpa_supplicant.conf, but a stick set up
+            # by older software still has one, with the old network's key.
+            if WPA_SUPPLICANT_CONF.exists() and not clear_wpa_supplicant_networks():
+                return False
+
             log.info("WiFi configuration cleared (NetworkManager)")
             return True
 
