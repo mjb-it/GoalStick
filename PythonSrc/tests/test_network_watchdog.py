@@ -72,6 +72,50 @@ class TestEscalation:
         assert wd.actions == ["restart", "restart"]
 
 
+class TestOneFailedCheckIsNotAnOutage:
+    """
+    The lights blink red while the stick is offline. The first check after
+    power-on often runs before WiFi has connected, and a single lost check
+    happens on any network: neither is worth a minute of red.
+    """
+
+    def test_a_failed_first_check_is_not_reported(self, wd):
+        fail(wd)
+        wd._tick()
+        assert wd.events == []
+
+    def test_offline_is_reported_when_the_second_check_in_a_row_fails(self, wd):
+        fail(wd)
+        wd._tick()
+        wd._tick()
+        assert wd.events == [False]
+        assert wd.is_connected() is False
+
+    def test_wifi_coming_up_after_a_failed_first_check_shows_no_red(self, wd):
+        fail(wd)
+        wd._tick()
+        succeed(wd)
+        wd._tick()
+        assert wd.events == [True]
+
+    def test_one_lost_check_on_a_working_network_is_not_reported(self, wd):
+        succeed(wd)
+        wd._tick()
+        fail(wd)
+        wd._tick()
+        assert wd.is_connected() is True
+        succeed(wd)
+        wd._tick()
+        assert wd.events == [True]
+
+    def test_the_failed_check_still_counts_towards_recovery(self, wd):
+        # Holding back the lights must not delay the WiFi restart.
+        fail(wd)
+        wd._tick()
+        wd._tick()
+        assert wd.actions == ["restart"]
+
+
 class TestMaintenance:
     def test_reboot_waits_for_maintenance_to_finish(self, wd, monkeypatch):
         # Rebooting halfway through dpkg or pip leaves the system broken.

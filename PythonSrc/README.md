@@ -65,7 +65,7 @@ The LED strip is used for status indication. No separate status LED needed.
 | White | Fast blink | Factory reset armed - hold the button 10 seconds again to wipe the stick |
 | Cyan | Slow blink | Updating |
 | Red | Solid | Error |
-| Red | Fast blink | No network connectivity |
+| Red | Fast blink | No network connectivity (after two failed checks in a row, a minute apart) |
 
 Status colours use the firmware's solid-colour command (`S:RRGGBB`). An ESP32
 still running firmware from before that command existed is detected (it does
@@ -337,7 +337,8 @@ Safeguards:
   restarted; after 15 minutes the Pi reboots, at most 3 times in a row
   without connectivity returning. Connectivity is probed with ping and a TCP
   connect to the NHL API so ICMP-blocking networks are not misdetected. The
-  LED strip blinks red while offline.
+  LED strip blinks red while offline. One failed check is not shown: the
+  first check after power-on often runs before WiFi has connected.
 - **Config writes** go to a temp file and are renamed into place, so power
   loss cannot truncate `config.json`.
 

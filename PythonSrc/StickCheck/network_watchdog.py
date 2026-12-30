@@ -22,6 +22,10 @@ DEFAULT_STATE_PATH = Path("/etc/goalstick/network_watchdog.json")
 @dataclass
 class NetworkWatchdogConfig:
     check_interval: int = 60                 # Seconds between checks
+    # Consecutive failed checks before the stick is called offline (the
+    # lights blink red). One failed check is usually the first after
+    # power-on, before WiFi has connected, or a passing blip.
+    offline_after_failures: int = 2
     interface_restart_threshold: int = 5     # Bounce WiFi after this many consecutive failures
     failure_threshold: int = 15              # Reboot after this many consecutive failures
     max_consecutive_reboots: int = 3         # Stop rebooting after this many back-to-back watchdog reboots
@@ -47,7 +51,8 @@ class NetworkWatchdog:
        endless reboot loop when the router is simply gone.
 
     `on_connectivity_change(connected: bool)` is called on transitions so the
-    caller can update the status LED.
+    caller can update the status LED. Going offline is reported only after
+    `offline_after_failures` failed checks in a row; recovery counts every one.
     """
 
     def __init__(self, config: NetworkWatchdogConfig = None,
@@ -190,7 +195,8 @@ class NetworkWatchdog:
 
         self._consecutive_failures += 1
         log.warning(f"Network check failed ({self._consecutive_failures}/{self.config.failure_threshold})")
-        self._set_connected(False)
+        if self._consecutive_failures >= self.config.offline_after_failures:
+            self._set_connected(False)
 
         if (self._consecutive_failures >= self.config.interface_restart_threshold
                 and not self._interface_restarted):
@@ -249,5 +255,5 @@ class NetworkWatchdog:
         return self._running
 
     def is_connected(self) -> Optional[bool]:
-        """Last known connectivity, or None before the first check."""
+        """Connectivity as last reported, or None while it is not known yet."""
         return self._connected
