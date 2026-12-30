@@ -99,11 +99,9 @@ class SchedulerConfig:
     serial_baud_rate: int = 115200
     team_colors_path: str = None  # Path to team_colors.json, None for default
     # Bluetooth settings
-    bluetooth_device_name: str = None  # Will use hostname if None
-    bluetooth_pairing_timeout: int = 180  # 3 minutes
+    bluetooth_device_name: str = None  # None: GoalStick-XXXX from the Bluetooth address
     # Button settings
-    pairing_button_pin: int = 17  # BCM GPIO pin for pairing button
-    pairing_button_hold_time: float = 3.0  # Seconds to hold for pairing
+    button_pin: int = 17  # BCM GPIO pin of the button
     factory_reset_hold_time: float = 10.0  # Seconds to hold for factory reset
     # ESP32 reset settings
     esp32_reset_pin: int = 27  # BCM GPIO pin connected to ESP32 EN pin

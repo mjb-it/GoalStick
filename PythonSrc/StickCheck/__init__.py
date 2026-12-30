@@ -5,8 +5,6 @@ from .wifi_config import configure_wifi, is_wifi_configured, validate_ssid, vali
 from .config_store import ConfigStore, UserConfig
 from .bluetooth_pairing import BluetoothPairing, BluetoothConfig, PairingStatus
 from .bluetooth_server import (
-    BluetoothServer,
-    BluetoothServerConfig,
     ReceivedConfig,
     BluetoothCommandServer,
     CommandHandler,
@@ -34,8 +32,6 @@ __all__ = [
     "BluetoothPairing",
     "BluetoothConfig",
     "PairingStatus",
-    "BluetoothServer",
-    "BluetoothServerConfig",
     "ReceivedConfig",
     "BluetoothCommandServer",
     "CommandHandler",

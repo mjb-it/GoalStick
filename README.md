@@ -55,8 +55,6 @@ python main.py --team WSH
 # Show currently configured team
 python main.py --show-team
 
-# Enter Bluetooth pairing mode
-python main.py --pair
 ```
 
 ## Testing
@@ -79,7 +77,7 @@ make python-test-cov
 | `pre_game_wake_minutes` | int | 5 | Minutes before game to wake up |
 | `serial_port` | str | "/dev/serial0" | Serial port for ESP32 communication |
 | `serial_baud_rate` | int | 115200 | Baud rate for serial communication |
-| `pairing_button_pin` | int | 17 | BCM GPIO pin for pairing button |
+| `button_pin` | int | 17 | BCM GPIO pin of the button (factory reset) |
 | `esp32_reset_pin` | int | 27 | BCM GPIO pin connected to ESP32 EN |
 
 ## Dependencies
@@ -221,14 +219,16 @@ Example: `C:FFFFFF,002D62,E51937\n` (Washington Capitals colors)
 | VIN | 5V | Power |
 | GND | GND | Ground |
 
-### Pairing Button
+### Button
 
 | Raspberry Pi | Button |
 |--------------|--------|
 | GPIO 17 | Pin 1 (uses internal pull-up) |
 | GND | Pin 2 |
 
-Press and hold for 3 seconds to enter pairing mode.
+The button only resets the stick: hold 10 seconds (the strip blinks white),
+release, and hold 10 seconds again within a minute. Nothing else needs it;
+the app connects and changes WiFi without it.
 
 ## Hardware Protection
 

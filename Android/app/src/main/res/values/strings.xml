@@ -71,10 +71,10 @@
 
     <!-- Changing WiFi -->
     <string name="wifi_dialog_title">Change WiFi</string>
-    <string name="wifi_dialog_hold_button">Hold the button on the stick for 3 seconds, until it blinks blue. That unlocks its WiFi settings.</string>
+    <string name="wifi_dialog_hold_button">This stick runs older software: hold its button for 3 seconds, until it blinks blue, to unlock its WiFi settings.</string>
     <string name="wifi_dialog_hold_button_unknown">Hold the button on the stick for 3 seconds, until it blinks blue. Then enter the network it should join.</string>
     <string name="wifi_dialog_reconnecting">Reconnecting to the stick…</string>
-    <string name="wifi_dialog_ready">The stick is ready. Enter the network it should join.</string>
+    <string name="wifi_dialog_ready">Enter the network the stick should join.</string>
     <string name="wifi_dialog_confirm">Change WiFi</string>
 
     <!-- Toasts -->

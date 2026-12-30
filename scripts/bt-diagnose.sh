@@ -26,7 +26,7 @@ systemctl is-active goalstick.service || problem "goalstick.service is not activ
 systemctl show goalstick.service -p ActiveEnterTimestamp -p NRestarts -p StatusText
 if journalctl -u goalstick.service -b --no-pager 2>/dev/null | grep -q "WiFi not configured"; then
     echo "NOTE: the service started without WiFi (magenta blink). It listens for the app"
-    echo "      all the same, and accepts a first network from it without the button."
+    echo "      all the same, and takes its network from it."
 fi
 
 section "2. Is bluetoothd running with --compat (needed to publish the serial port record)?"

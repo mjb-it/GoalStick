@@ -353,7 +353,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (result.ok) {
             refreshConfig()
             _events.emit(UiEvent.WifiSaved)
-            releasePairingMode()
         } else {
             failed(result, "Could not set up WiFi")
         }
@@ -364,26 +363,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (!result.ok) failed(result, "Could not run the test")
     }
 
-    /** The user is done with WiFi changes (the dialog closed). */
-    fun handBackStick() {
-        viewModelScope.launch { releasePairingMode() }
-    }
-
-    /**
-     * A stick whose button was held stays in pairing mode until its client
-     * hangs up or goes quiet for five minutes. Hang up, so it goes back to
-     * normal now; the next request reconnects by itself.
-     */
-    private suspend fun releasePairingMode() {
-        val config = _currentConfig.value ?: return
-        if (config.wifiConfigured != true || config.wifiChangeAllowed != true) return
-        bluetoothManager.dropLink()
-        _currentConfig.value = _currentConfig.value?.copy(wifiChangeAllowed = false)
-    }
-
     /**
      * Ask the stick for its state again without showing progress or errors;
-     * used while waiting for the button to be held.
+     * used while the WiFi dialog waits for a stick on older code, which
+     * unlocks WiFi changes only after its button has been held.
      */
     fun refreshQuietly() {
         if (_busy.value || !bluetoothManager.isConnected()) return

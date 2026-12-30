@@ -27,7 +27,7 @@ class DeviceState(Enum):
     """Device states with corresponding LED strip colors."""
     OFF = "off"                   # LED off - normal operation
     BOOTING = "booting"           # Yellow - starting up
-    PAIRING = "pairing"           # Blue blink - Bluetooth pairing mode
+    RESET_ARMED = "reset_armed"   # White fast blink - hold again to factory reset
     ERROR = "error"               # Red solid - error state
     NO_NETWORK = "no_network"     # Red blink - no network connectivity
     NO_WIFI_CONFIG = "no_wifi"    # Magenta blink - WiFi not configured
@@ -63,7 +63,8 @@ class StatusLED:
     STATE_PATTERNS = {
         DeviceState.OFF:              ("off", "solid"),
         DeviceState.BOOTING:          ("yellow", "solid"),
-        DeviceState.PAIRING:          ("blue", "slow_blink"),
+        # Not red: solid red is an error and blinking red is "no network".
+        DeviceState.RESET_ARMED:      ("white", "fast_blink"),
         DeviceState.ERROR:            ("red", "solid"),
         DeviceState.NO_NETWORK:       ("red", "fast_blink"),
         DeviceState.NO_WIFI_CONFIG:   ("magenta", "slow_blink"),

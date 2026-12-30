@@ -575,7 +575,8 @@ class MainActivity : AppCompatActivity() {
 
             wifiDialogJob = lifecycleScope.launch {
                 launch {
-                    // Ask the stick until it says the button has been held
+                    // Sticks on current code always allow a change. One on older code
+                    // says no until its button has been held: keep asking it.
                     var first = true
                     while (true) {
                         val config = viewModel.currentConfig.value
@@ -611,9 +612,6 @@ class MainActivity : AppCompatActivity() {
             wifiDialogJob = null
             wifiDialog = null
             wifiDialogPasswordLayout = null
-            // If the button was held but nothing was sent, let the stick go
-            // back to normal now rather than after its idle timeout
-            viewModel.handBackStick()
         }
 
         // Most people want the network their phone is on; failing that, the stick's current one

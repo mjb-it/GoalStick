@@ -27,6 +27,37 @@ def resets(monkeypatch):
     return calls
 
 
+class FakeLights:
+    """Stands in for the status LED and records the timers the service starts."""
+
+    def __init__(self):
+        self.state = main.DeviceState.OFF
+        self.timers = []
+
+    def set_state(self, state):
+        self.state = state
+
+    def get_state(self):
+        return self.state
+
+
+@pytest.fixture
+def lights(service, monkeypatch):
+    fake = FakeLights()
+    service.status_led = fake
+
+    class Timer:
+        def __init__(self, seconds, function):
+            fake.timers.append((seconds, function))
+            self.daemon = False
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr(main.threading, "Timer", Timer)
+    return fake
+
+
 class TestFactoryReset:
     def test_blocked_shortly_after_start(self, service, resets):
         service.clock += 5
@@ -57,6 +88,66 @@ class TestFactoryReset:
         service.clock += 20
         service._on_factory_reset()
         assert resets == [1]
+
+    def test_armed_reset_shows_on_the_lights(self, service, resets, lights):
+        # Without a signal there is no telling a stick that is waiting for
+        # the second hold from one that ignored the first.
+        service.clock += 120
+        service._on_factory_reset()
+        assert lights.state == main.DeviceState.RESET_ARMED
+
+    def test_lights_go_back_when_the_arming_lapses(self, service, resets, lights):
+        lights.state = main.DeviceState.NO_NETWORK
+        service.clock += 120
+        service._on_factory_reset()
+        seconds, lapse = lights.timers[-1]
+        assert seconds == main.FACTORY_RESET_ARM_SECONDS
+
+        service.clock += seconds + 1
+        lapse()
+
+        assert lights.state == main.DeviceState.NO_NETWORK
+        assert resets == []
+
+    def test_an_old_timer_does_not_cancel_a_newer_arming(self, service, resets, lights):
+        service.clock += 120
+        service._on_factory_reset()
+        _, first_lapse = lights.timers[-1]
+        service.clock += main.FACTORY_RESET_ARM_SECONDS + 1
+        service._on_factory_reset()          # armed again, later
+
+        service.clock += 5
+        first_lapse()                        # the first arming's timer fires late
+
+        assert lights.state == main.DeviceState.RESET_ARMED
+
+    def test_network_coming_back_while_armed_is_not_forgotten(self, service, resets, lights):
+        # The light was blinking red for "no network" when the button was
+        # held. The network returns during the minute: afterwards the light
+        # must not go back to blinking red.
+        lights.state = main.DeviceState.NO_NETWORK
+        service.clock += 120
+        service._on_factory_reset()
+        _, lapse = lights.timers[-1]
+
+        service._on_connectivity(True)
+        assert lights.state == main.DeviceState.RESET_ARMED
+
+        service.clock += main.FACTORY_RESET_ARM_SECONDS + 1
+        lapse()
+        assert lights.state == main.DeviceState.OFF
+
+    def test_network_dropping_while_armed_shows_afterwards(self, service, resets, lights):
+        service.clock += 120
+        service._on_factory_reset()
+        _, lapse = lights.timers[-1]
+
+        service._on_connectivity(False)
+        assert lights.state == main.DeviceState.RESET_ARMED
+
+        service.clock += main.FACTORY_RESET_ARM_SECONDS + 1
+        lapse()
+        assert lights.state == main.DeviceState.NO_NETWORK
 
     def test_uptime_guard_ignores_wall_clock_steps(self, monkeypatch, resets):
         # No RTC: the wall clock jumps forward by months when NTP syncs,
@@ -91,15 +182,6 @@ class TestWaitForWifiSetup:
         assert service.wait_for_wifi_setup(poll_seconds=0.01) is True
         assert restarts == []
         service.status_led.set_state.assert_called_with(main.DeviceState.OFF)
-
-    def test_keeps_waiting_while_pairing_mode_is_running(self, monkeypatch, service):
-        self.make(monkeypatch, service)
-        service.pairing_in_progress = True
-        thread = self.waiting(service)
-        assert thread.is_alive()
-        service.pairing_in_progress = False
-        thread.join(timeout=2)
-        assert not thread.is_alive()
 
     def test_keeps_waiting_while_the_stick_is_still_joining_the_network(self, monkeypatch, service):
         # The profile exists from the moment the join is attempted; if the
@@ -182,16 +264,6 @@ class TestConfig:
         # 0.5 s polling is 2 requests a second for three hours, each on a
         # fresh TLS connection; goals do not need that.
         assert main.build_config().check_interval >= 2.0
-
-    def test_pairing_mode_reports_saved_settings(self, monkeypatch):
-        server = MagicMock()
-        server.start.return_value = True
-        monkeypatch.setattr(main, "BluetoothServer", lambda config, led_controller: server)
-        changed = []
-        main.run_pairing_mode(SchedulerConfig(), led_controller=MagicMock(), on_config_changed=lambda: changed.append(1))
-        callback = server.set_config_callback.call_args[0][0]
-        callback(MagicMock(team_abbr="TOR", wifi_ssid=None))
-        assert changed == [1]
 
 
 class TestRun:

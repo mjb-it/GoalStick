@@ -13,8 +13,6 @@ from StickCheck.bluetooth_server import (
     MessageFramer,
     FramingError,
     CommandHandler,
-    BluetoothServer,
-    BluetoothServerConfig,
     encode_response,
     TEST_GOAL_MIN_INTERVAL,
 )
@@ -101,7 +99,7 @@ def led():
 
 @pytest.fixture
 def handler(store, led):
-    h = CommandHandler(led_controller=led, config_store=store, allow_wifi=False)
+    h = CommandHandler(led_controller=led, config_store=store)
     h._get_ip_address = lambda: "10.0.0.5"
     return h
 
@@ -181,39 +179,20 @@ class TestCommandHandler:
         assert handler.handle({"type": "config", "celebration_delay_seconds": True})["status"] == "error"
         assert handler.handle({"type": "config", "celebration_delay_seconds": [1]})["status"] == "error"
 
-    def test_wifi_refused_outside_pairing_mode(self, handler, store, monkeypatch):
-        import StickCheck.wifi_config as wc
-        called = []
-        monkeypatch.setattr(wc, "configure_wifi", lambda s, p: called.append((s, p)) or True)
-        resp = handler.handle({"type": "config", "team_abbr": "TOR",
-                               "wifi_ssid": "Home", "wifi_password": "secret123"})
-        assert resp["status"] == "error"
-        assert called == []
-        assert store.get_team() == "WSH"  # nothing applied
-
-    def test_ssid_without_password_is_ignored(self, handler, store, monkeypatch):
-        import StickCheck.wifi_config as wc
-        called = []
-        monkeypatch.setattr(wc, "configure_wifi", lambda s, p: called.append(1) or True)
-        resp = handler.handle({"type": "config", "team_abbr": "TOR", "wifi_ssid": "Home", "wifi_password": ""})
-        assert resp == {"status": "ok", "wifi": "skipped"}
-        assert store.get_team() == "TOR"
-        assert called == []
-
     def test_password_without_ssid_rejected(self, store, led):
-        h = CommandHandler(led_controller=led, config_store=store, allow_wifi=True)
+        h = CommandHandler(led_controller=led, config_store=store)
         assert h.handle({"type": "config", "wifi_password": "secret123"})["status"] == "error"
 
     def test_non_string_wifi_fields_rejected(self, store, led):
-        h = CommandHandler(led_controller=led, config_store=store, allow_wifi=True)
+        h = CommandHandler(led_controller=led, config_store=store)
         assert h.handle({"type": "config", "wifi_ssid": 5, "wifi_password": "secret123"})["status"] == "error"
 
-    def test_wifi_applied_in_pairing_mode(self, store, led, monkeypatch):
+    def test_wifi_and_team_applied_together(self, store, led, monkeypatch):
         import StickCheck.wifi_config as wc
         called = []
         monkeypatch.setattr(wc, "configure_wifi", lambda s, p: called.append((s, p)) or True)
         received = []
-        h = CommandHandler(led_controller=led, config_store=store, allow_wifi=True,
+        h = CommandHandler(led_controller=led, config_store=store,
                            on_config_received=received.append)
         resp = h.handle({"type": "config", "team_abbr": "TOR",
                          "wifi_ssid": "Home", "wifi_password": "secret123"})
@@ -228,7 +207,7 @@ class TestCommandHandler:
     def test_wifi_failure_reported(self, store, led, monkeypatch):
         import StickCheck.wifi_config as wc
         monkeypatch.setattr(wc, "configure_wifi", lambda s, p: False)
-        h = CommandHandler(led_controller=led, config_store=store, allow_wifi=True)
+        h = CommandHandler(led_controller=led, config_store=store)
         resp = h.handle({"type": "config", "team_abbr": "TOR",
                          "wifi_ssid": "Home", "wifi_password": "secret123"})
         assert resp["status"] == "error"
@@ -238,7 +217,7 @@ class TestCommandHandler:
         import StickCheck.wifi_config as wc
         called = []
         monkeypatch.setattr(wc, "configure_wifi", lambda s, p: called.append(1) or True)
-        h = CommandHandler(led_controller=led, config_store=store, allow_wifi=True)
+        h = CommandHandler(led_controller=led, config_store=store)
         resp = h.handle({"type": "config", "wifi_ssid": "Home\n", "wifi_password": "secret123"})
         assert resp["status"] == "error"
         resp = h.handle({"type": "config", "wifi_ssid": "Home", "wifi_password": "short"})
@@ -252,7 +231,7 @@ class TestCommandHandler:
 
 
 # ---------------------------------------------------------------------------
-# Pairing-mode server
+# Fake sockets
 # ---------------------------------------------------------------------------
 
 class FakeClientSocket:
@@ -273,111 +252,6 @@ class FakeClientSocket:
 
     def close(self):
         pass
-
-
-class FakeServerSocket:
-    """Hands out one client, then behaves like an idle listening socket."""
-
-    def __init__(self, client=None):
-        self.client = client
-
-    def accept(self):
-        if self.client is None:
-            raise socket.timeout()
-        client, self.client = self.client, None
-        return client, ("AA:BB:CC:DD:EE:FF", 1)
-
-    def close(self):
-        pass
-
-
-def led_commands(led):
-    return [c.args[0] for c in led._send_command.call_args_list]
-
-
-@pytest.fixture
-def pairing_env(monkeypatch, store, led):
-    """Stub out the adapter, SDP and sockets so BluetoothServer.start() can run."""
-    led.is_connected.return_value = True
-    monkeypatch.setattr(BluetoothServer, "_setup_bluetooth", lambda self: True)
-    monkeypatch.setattr(BluetoothServer, "FLASH_SECONDS", 0)
-    monkeypatch.setattr(bluetooth_server, "_register_sdp_service", lambda channel: None)
-    monkeypatch.setattr(bluetooth_server, "_set_scan_mode", lambda discoverable: None)
-    monkeypatch.setattr(bluetooth_server, "clear_paired_devices", lambda: True, raising=False)
-    monkeypatch.setattr(bluetooth_server, "ConfigStore", lambda: store)
-
-    def make(client=None, timeout=5):
-        fake = FakeServerSocket(client)
-        monkeypatch.setattr(bluetooth_server, "_create_server_socket",
-                            lambda channel, accept_timeout: fake)
-        return BluetoothServer(BluetoothServerConfig(device_name="test", timeout=timeout),
-                               led_controller=led)
-
-    return make
-
-
-class TestPairingServer:
-
-    def test_connection_alone_completes_pairing(self, pairing_env, led):
-        server = pairing_env(client=FakeClientSocket())
-
-        assert server.start() is True
-
-        assert server.paired is True
-        assert server.last_received_config is None
-        cmds = led_commands(led)
-        assert cmds[0] == "C:0000FF", "blue while waiting"
-        assert "C:00FF00" in cmds, "green once the app connects"
-        assert cmds.index("C:00FF00") > cmds.index("C:0000FF")
-        assert "C:00FFFF" not in cmds, "no separate 'connected' colour"
-        led.idle.assert_called()  # strip ends dark
-        assert server._blink_thread is None
-
-    def test_config_sent_during_pairing_is_kept(self, pairing_env, led, store):
-        client = FakeClientSocket([encode_response({"type": "config", "team_abbr": "TOR"})])
-        server = pairing_env(client=client)
-
-        assert server.start() is True
-
-        assert server.last_received_config.team_abbr == "TOR"
-        assert store.get_team() == "TOR"
-        assert json.loads(client.sent.decode().strip())["status"] == "ok"
-
-    def test_timeout_without_connection_flashes_red(self, pairing_env, led):
-        server = pairing_env(client=None, timeout=0.05)
-
-        assert server.start() is False
-
-        assert server.paired is False
-        cmds = led_commands(led)
-        assert cmds[0] == "C:0000FF"
-        assert "C:FF0000" in cmds
-        assert "C:00FF00" not in cmds
-        led.idle.assert_called()
-        assert server._blink_thread is None
-
-    def test_bonds_are_cleared_before_listening(self, pairing_env, monkeypatch):
-        """A stale bond makes the controller reject the phone before our socket
-        ever sees it, so pairing mode must start from an empty bond list."""
-        events = []
-        monkeypatch.setattr(bluetooth_server, "clear_paired_devices",
-                            lambda: events.append("clear") or True)
-        server = pairing_env(client=FakeClientSocket())
-        real_create = bluetooth_server._create_server_socket
-        monkeypatch.setattr(bluetooth_server, "_create_server_socket",
-                            lambda channel, accept_timeout: events.append("listen")
-                            or real_create(channel, accept_timeout))
-
-        assert server.start() is True
-
-        assert events == ["clear", "listen"]
-
-    def test_pairing_proceeds_when_clearing_bonds_fails(self, pairing_env, monkeypatch):
-        monkeypatch.setattr(bluetooth_server, "clear_paired_devices", lambda: False)
-        server = pairing_env(client=FakeClientSocket())
-
-        assert server.start() is True
-        assert server.paired is True
 
 
 # ---------------------------------------------------------------------------
@@ -518,19 +392,12 @@ class TestCommandHandlerRobustness:
 
     def test_rejected_wifi_leaves_team_and_delay_untouched(self, store, led):
         store.set_team("WSH")
-        h = CommandHandler(led_controller=led, config_store=store, allow_wifi=True)
+        h = CommandHandler(led_controller=led, config_store=store)
         resp = h.handle({"type": "config", "team_abbr": "TOR", "celebration_delay_seconds": 9,
                          "wifi_ssid": "Home", "wifi_password": "short"})
         assert resp["status"] == "error"
         assert store.get_team() == "WSH"
         assert store.get_celebration_delay() == 0
-
-    def test_wifi_refused_outside_pairing_leaves_team_untouched(self, handler, store):
-        store.set_team("WSH")
-        resp = handler.handle({"type": "config", "team_abbr": "TOR",
-                               "wifi_ssid": "Home", "wifi_password": "longenough"})
-        assert resp["status"] == "error"
-        assert store.get_team() == "WSH"
 
 
 class BlockingClientSocket:
@@ -663,7 +530,7 @@ class TestBackgroundServer:
         assert wait_for(lambda: b"pong" in client.sent)
 
     def test_stop_hangs_up_on_a_connected_client(self, background_env):
-        # Pairing mode needs the channel now, not after the idle timeout.
+        # A stopped listener must let go now, not after the idle timeout.
         import time as _time
         client = BlockingClientSocket()
         server = background_env(ScriptedServerSocket([client]))
@@ -778,14 +645,6 @@ class TestStickName:
         monkeypatch.setattr(bluetooth_server, "_get_local_bluetooth_address", lambda: None)
         assert bluetooth_server.stick_name() == "GoalStick"
 
-    def test_pairing_mode_uses_the_same_name(self, monkeypatch):
-        monkeypatch.setattr(bluetooth_server, "stick_name", lambda: "GoalStick-0720")
-        assert BluetoothServer().config.device_name == "GoalStick-0720"
-
-    def test_a_configured_name_wins(self, monkeypatch):
-        monkeypatch.setattr(bluetooth_server, "stick_name", lambda: "GoalStick-0720")
-        assert BluetoothServer(BluetoothServerConfig(device_name="bench")).config.device_name == "bench"
-
 
 class TestPairingIsRefused:
     """
@@ -831,35 +690,24 @@ class TestWifiState:
     def config(self, handler):
         return handler.handle({"type": "get_config"})["config"]
 
-    def test_app_is_told_the_network_and_that_a_change_needs_the_button(self, wifi, store, led):
-        h = CommandHandler(led_controller=led, config_store=store, allow_wifi=False, device_name="GoalStick-0720")
+    def test_app_is_told_the_network_and_that_it_can_be_changed(self, wifi, store, led):
+        h = CommandHandler(led_controller=led, config_store=store, device_name="GoalStick-0720")
         config = self.config(h)
         assert config["wifi_configured"] is True
         assert config["wifi_ssid"] == "Home"
-        assert config["wifi_change_allowed"] is False
+        # Still reported: an app from before the button was dropped waits
+        # for this before it unlocks its WiFi fields.
+        assert config["wifi_change_allowed"] is True
         assert config["name"] == "GoalStick-0720"
 
     def test_app_is_told_when_the_stick_has_no_wifi(self, wifi, store, led):
         wifi.update(configured=False, ssid=None)
-        h = CommandHandler(led_controller=led, config_store=store, allow_wifi=False, device_name="x")
+        h = CommandHandler(led_controller=led, config_store=store, device_name="x")
         config = self.config(h)
         assert config["wifi_configured"] is False
         assert config["wifi_ssid"] is None
 
-    def test_pairing_mode_reports_that_wifi_can_be_changed(self, wifi, store, led):
-        h = CommandHandler(led_controller=led, config_store=store, allow_wifi=True, device_name="x")
-        assert self.config(h)["wifi_change_allowed"] is True
-
-    def test_permission_can_change_while_a_client_is_connected(self, wifi, store, led):
-        allowed = [False]
-        h = CommandHandler(led_controller=led, config_store=store, allow_wifi=lambda: allowed[0], device_name="x")
-        request = {"type": "config", "wifi_ssid": "Home", "wifi_password": "secret123"}
-        assert h.handle(request)["status"] == "error"
-        allowed[0] = True
-        assert self.config(h)["wifi_change_allowed"] is True
-        assert h.handle(request) == {"status": "ok", "wifi": "ok"}
-
-    def test_a_stick_with_no_wifi_accepts_its_first_network_without_the_button(self, wifi, background_env):
+    def test_a_stick_with_no_wifi_accepts_its_first_network(self, wifi, background_env):
         wifi.update(configured=False, ssid=None)
         client = FakeClientSocket([b'{"type":"config","wifi_ssid":"Home","wifi_password":"secret123"}\n'])
         server = background_env(ScriptedServerSocket([client]))
@@ -868,13 +716,13 @@ class TestWifiState:
         assert json.loads(client.sent) == {"status": "ok", "wifi": "ok"}
         assert wifi["applied"] == [("Home", "secret123")]
 
-    def test_a_stick_that_has_wifi_still_needs_the_button_to_change_it(self, wifi, background_env):
+    def test_a_stick_that_has_wifi_takes_a_new_network_without_the_button(self, wifi, background_env):
         client = FakeClientSocket([b'{"type":"config","wifi_ssid":"Other","wifi_password":"secret123"}\n'])
         server = background_env(ScriptedServerSocket([client]))
         server.start()
         assert wait_for(lambda: client.sent.endswith(b"\n"))
-        assert json.loads(client.sent)["status"] == "error"
-        assert wifi["applied"] == []
+        assert json.loads(client.sent) == {"status": "ok", "wifi": "ok"}
+        assert wifi["applied"] == [("Other", "secret123")]
 
     def test_server_is_busy_while_a_request_is_being_handled(self, wifi, background_env, monkeypatch):
         import threading

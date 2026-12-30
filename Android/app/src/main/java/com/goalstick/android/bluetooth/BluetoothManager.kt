@@ -266,15 +266,6 @@ class BluetoothManager(private val context: Context) {
     }
 
     /**
-     * Close the link but stay "connected": the next request opens it again.
-     * The stick leaves pairing mode when its client hangs up, so this is how
-     * the app hands the stick back after a WiFi change.
-     */
-    suspend fun dropLink() = withContext(Dispatchers.IO) {
-        ioMutex.withLock { closeSocket() }
-    }
-
-    /**
      * Try the SDP-based socket first; if the Pi's SDP record is missing (sdptool
      * failed) fall back to the well-known channel.
      */

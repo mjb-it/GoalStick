@@ -1,19 +1,12 @@
 """
-Bluetooth RFCOMM (SPP) servers for the Android app.
+Bluetooth RFCOMM (SPP) server for the Android app.
 
-Two servers share one implementation:
+`BluetoothCommandServer` runs whenever the service is up, before WiFi is set
+up too. Through it the app reads the stick's state, sets team and delay,
+fires a test celebration and sets or changes the WiFi network.
 
-* `BluetoothCommandServer` - the everyday server. Runs whenever the service
-  is up, before WiFi is set up too, so the app can read config, change
-  team/delay and fire a test celebration. It accepts WiFi credentials only
-  while the stick has no WiFi at all (a new stick's first network).
-* `BluetoothServer` - pairing mode. Started by a physical button hold (or
-  `main.py --pair`); replaces the everyday server until the app disconnects.
-  WiFi credentials are accepted: this is the only way to change the WiFi of
-  a stick that already has one. Nothing has to be sent.
-
-"Pairing mode" is a historical name. Neither server pairs in the Bluetooth
-sense, and the adapter refuses pairing altogether (see `_set_scan_mode`).
+There is no pairing: the adapter refuses it (see `_set_scan_mode`), and
+there is no pairing mode. The button on the stick is for factory reset only.
 
 Wire protocol
 -------------
@@ -29,9 +22,9 @@ Transport security
 ------------------
 The sockets use BT_SECURITY_LOW to match the app's insecure RFCOMM socket:
 on a headless device Just Works pairing is the only option, and bonding has
-proven unreliable (see git history). Physical access to the button is the
-gate for changing WiFi; otherwise the everyday server limits itself to
-low-impact operations and validates everything it receives.
+proven unreliable (see git history). Any phone in range can therefore send
+every command, a WiFi change included; the server validates everything it
+receives and never sends the WiFi password back.
 """
 
 import json
@@ -43,7 +36,7 @@ import subprocess
 import threading
 import time
 from dataclasses import dataclass
-from typing import Callable, List, Optional, Tuple, Union
+from typing import Callable, List, Optional, Tuple
 
 from .config_store import ConfigStore, normalize_team_abbr, clamp_delay
 
@@ -70,13 +63,6 @@ class ReceivedConfig:
     wifi_ssid: str
     wifi_password: str
     team_abbr: str
-
-
-@dataclass
-class BluetoothServerConfig:
-    device_name: str = None  # Will use hostname if None
-    timeout: int = 180  # 3 minutes
-    channel: int = 1
 
 
 # ---------------------------------------------------------------------------
@@ -161,14 +147,10 @@ class CommandHandler:
     """
 
     def __init__(self, led_controller=None, config_store: Optional[ConfigStore] = None,
-                 allow_wifi: Union[bool, Callable[[], bool]] = False,
                  on_config_received: Optional[Callable[[ReceivedConfig], None]] = None,
                  device_name: Optional[str] = None):
         self.led_controller = led_controller
         self.config_store = config_store or ConfigStore()
-        # A bool, or a callable for a permission that changes while a client
-        # is connected (a stick with no WiFi yet accepts its first network).
-        self.allow_wifi = allow_wifi
         self.on_config_received = on_config_received
         self.device_name = device_name
         # True while a request is being handled (joining WiFi takes a while)
@@ -195,15 +177,6 @@ class CommandHandler:
             pass
         return None
 
-    def wifi_allowed(self) -> bool:
-        """May this connection change WiFi right now?"""
-        allow = self.allow_wifi
-        try:
-            return bool(allow() if callable(allow) else allow)
-        except Exception:
-            log.exception("Could not decide whether WiFi may be changed - refusing")
-            return False
-
     def _current_config(self) -> dict:
         from . import wifi_config
         config = self.config_store.load()
@@ -213,11 +186,12 @@ class CommandHandler:
             "team_abbr": config.team_abbr,
             "celebration_delay_seconds": config.celebration_delay_seconds,
             "ip_address": self._get_ip_address(),
-            # The app asks for WiFi first on a stick that has none, and
-            # explains the button when a change is not allowed.
+            # The app asks for WiFi first on a stick that has none.
             "wifi_configured": wifi.configured,
             "wifi_ssid": wifi.ssid,
-            "wifi_change_allowed": self.wifi_allowed(),
+            # Always true since the button stopped gating WiFi changes. Kept
+            # because the app locks its WiFi fields while this is false.
+            "wifi_change_allowed": True,
         }
 
     def _team_is_known(self, team: str) -> bool:
@@ -314,8 +288,6 @@ class CommandHandler:
             log.info("Ignoring wifi_ssid without a password")
         if wants_wifi and not ssid:
             return self._error("wifi_ssid is required with wifi_password")
-        if wants_wifi and not self.wifi_allowed():
-            return self._error("wifi configuration requires pairing mode")
 
         if wants_wifi:
             from .wifi_config import configure_wifi, validate_ssid, validate_passphrase, WifiValidationError
@@ -462,7 +434,7 @@ def clear_paired_devices() -> bool:
     appear when someone pairs the stick from the phone's Bluetooth settings.
     Once such a bond goes stale on the phone, the controller rejects that
     phone at the link layer ("incorrect PIN or passkey") before our socket
-    ever sees it. Pairing mode therefore starts from an empty bond list.
+    ever sees it. Every listener start therefore begins from an empty bond list.
 
     Returns False if the bonded devices could not be listed.
     """
@@ -478,12 +450,6 @@ def clear_paired_devices() -> bool:
             log.info(f"Removing stale bond for {parts[1]}")
             _run_command(["bluetoothctl", "remove", parts[1]])
     return True
-
-
-def _set_device_class() -> None:
-    # "Computer - Uncategorized" with NO service classes so Android does not
-    # treat us as an audio device.
-    _run_command(["sudo", "hciconfig", "hci0", "class", "0x000100"])
 
 
 def _get_local_bluetooth_address() -> Optional[str]:
@@ -590,216 +556,13 @@ def _serve_client(client_socket: socket.socket, handler: CommandHandler,
 
 
 # ---------------------------------------------------------------------------
-# Pairing-mode server
-# ---------------------------------------------------------------------------
-
-class BluetoothServer:
-    """
-    Bluetooth RFCOMM server for pairing mode.
-
-    The server owns the LED strip while it runs:
-
-    * blue blink  - discoverable, waiting for the app to connect
-    * green flash - the app connected (pairing complete); strip then goes dark
-    * red flash   - nothing connected before the timeout
-
-    Pairing is complete the moment the app connects. The connection is then
-    served (config, get_config, test_goal) with the strip dark, and pairing
-    mode ends when the app disconnects.
-    """
-
-    DATA_TIMEOUT = 300      # Seconds a connected client may stay idle
-    BLINK_PERIOD = 1.0      # Seconds on / off for the waiting blink
-    FLASH_SECONDS = 2.0     # How long the paired / timeout flash is shown
-
-    def __init__(self, config: BluetoothServerConfig = None, led_controller=None):
-        self.config = config or BluetoothServerConfig()
-        if self.config.device_name is None:
-            self.config.device_name = stick_name()
-        self.led_controller = led_controller
-        self.paired = False
-        self.last_received_config: Optional[ReceivedConfig] = None
-        self._running = False
-        self._server_socket: Optional[socket.socket] = None
-        self._client_socket: Optional[socket.socket] = None
-        self._on_config_received: Optional[Callable[[ReceivedConfig], None]] = None
-        self._blink_stop = threading.Event()
-        self._blink_thread: Optional[threading.Thread] = None
-        self._flash_timer: Optional[threading.Timer] = None
-
-    def set_config_callback(self, callback: Callable[[ReceivedConfig], None]) -> None:
-        """Set callback to be called when configuration is received."""
-        self._on_config_received = callback
-
-    # --- LED strip -------------------------------------------------------
-
-    def _send_led_status(self, colors: list) -> None:
-        if self.led_controller and self.led_controller.is_connected():
-            self.led_controller._send_command("C:" + ",".join(colors))
-
-    def _led_off(self) -> None:
-        if self.led_controller and self.led_controller.is_connected():
-            self.led_controller._send_command("I")
-
-    def _blink_loop(self) -> None:
-        # start() sends the first blue synchronously; alternate from there.
-        while not self._blink_stop.wait(self.BLINK_PERIOD):
-            self._led_off()
-            if self._blink_stop.wait(self.BLINK_PERIOD):
-                break
-            self._send_led_status(["0000FF"])
-
-    def _start_waiting_blink(self) -> None:
-        self._blink_stop.clear()
-        self._send_led_status(["0000FF"])
-        self._blink_thread = threading.Thread(
-            target=self._blink_loop, daemon=True, name="PairingBlink")
-        self._blink_thread.start()
-
-    def _stop_waiting_blink(self) -> None:
-        self._blink_stop.set()
-        if self._blink_thread and self._blink_thread.is_alive():
-            self._blink_thread.join(timeout=2.0)
-        self._blink_thread = None
-
-    def _flash_paired(self) -> None:
-        """Green flash that turns itself off; does not block serving the app."""
-        self._stop_waiting_blink()
-        self._send_led_status(["00FF00"])
-        self._flash_timer = threading.Timer(self.FLASH_SECONDS, self._led_off)
-        self._flash_timer.daemon = True
-        self._flash_timer.start()
-
-    def _flash_failed(self) -> None:
-        self._stop_waiting_blink()
-        self._send_led_status(["FF0000"])
-        time.sleep(self.FLASH_SECONDS)
-        self._led_off()
-
-    # --- lifecycle -------------------------------------------------------
-
-    def _setup_bluetooth(self) -> bool:
-        """Configure the adapter for pairing: up, named, discoverable."""
-        _ensure_adapter_up()
-        _set_device_class()
-        # Stop PulseAudio so no audio profiles get advertised.
-        _run_command(["sudo", "killall", "pulseaudio"])
-        _set_device_name(self.config.device_name)
-        _set_scan_mode(discoverable=True)
-
-        _, output = _run_command(["hciconfig", "hci0"])
-        if "PSCAN" in output and "ISCAN" in output:
-            log.info(f"Bluetooth configured as '{self.config.device_name}' - discoverable and connectable")
-        else:
-            log.warning(f"Bluetooth may not be fully discoverable. hciconfig output: {output}")
-        return True
-
-    def start(self) -> bool:
-        """
-        Run pairing mode until the app connects and later disconnects, or until
-        `config.timeout` elapses with no connection.
-
-        Returns True if a client connected (pairing complete). Any configuration
-        the client sent is left in `last_received_config`.
-        """
-        log.info("Starting Bluetooth configuration server")
-        self._running = True
-        self.paired = False
-        self.last_received_config = None
-
-        if self.led_controller:
-            self.led_controller.connect()
-
-        handler = CommandHandler(
-            led_controller=self.led_controller,
-            config_store=ConfigStore(),
-            allow_wifi=True,
-            on_config_received=self._on_config_received,
-            device_name=self.config.device_name,
-        )
-
-        try:
-            clear_paired_devices()
-            self._setup_bluetooth()
-            _register_sdp_service(self.config.channel)
-
-            deadline = time.monotonic() + self.config.timeout
-            self._server_socket = _create_server_socket(self.config.channel, accept_timeout=5)
-            log.info(f"Listening for Bluetooth connections on channel {self.config.channel}")
-            self._start_waiting_blink()
-
-            while self._running and time.monotonic() < deadline:
-                try:
-                    self._client_socket, client_info = self._server_socket.accept()
-                except socket.timeout:
-                    continue
-
-                log.info(f"Paired with {client_info}")
-                self.paired = True
-                self._flash_paired()
-                try:
-                    _serve_client(self._client_socket, handler, self.DATA_TIMEOUT, lambda: self._running)
-                finally:
-                    try:
-                        self._client_socket.close()
-                    except OSError:
-                        pass
-                    self._client_socket = None
-
-                self.last_received_config = handler.last_received_config
-                log.info("Pairing client disconnected - leaving pairing mode")
-                return True
-
-            if self._running:
-                log.warning("Timeout waiting for Bluetooth connection")
-                self._flash_failed()
-            return False
-
-        except Exception as e:
-            log.error(f"Bluetooth server error: {e}")
-            self._flash_failed()
-            return False
-        finally:
-            self._cleanup()
-
-    def _cleanup(self) -> None:
-        self._running = False
-        self._stop_waiting_blink()
-        if self._flash_timer:
-            self._flash_timer.cancel()
-            self._flash_timer = None
-        for attr in ("_client_socket", "_server_socket"):
-            sock = getattr(self, attr)
-            if sock:
-                try:
-                    sock.close()
-                except OSError:
-                    pass
-                setattr(self, attr, None)
-
-        _set_scan_mode(discoverable=False)
-
-        if self.led_controller:
-            self.led_controller.idle()
-
-    def stop(self) -> None:
-        log.info("Stopping Bluetooth server")
-        self._running = False
-        self._cleanup()
-
-    def is_running(self) -> bool:
-        return self._running
-
-
-# ---------------------------------------------------------------------------
 # Background command server
 # ---------------------------------------------------------------------------
 
 class BluetoothCommandServer:
     """
     Background Bluetooth server that accepts commands from the Android app
-    during normal operation (get_config, test_goal, team/delay changes).
-    WiFi changes are refused; they require pairing mode.
+    (get_config, test_goal, team/delay and WiFi changes).
 
     The listener is supervised: whatever goes wrong (the adapter resets,
     bluetoothd is restarted by a package upgrade, an unexpected error), it is
@@ -822,9 +585,8 @@ class BluetoothCommandServer:
         self._handler: Optional[CommandHandler] = None
         self.config_store = config_store or ConfigStore()
         self.channel = channel
-        # Discoverable so the app can find the device without a button press.
-        # Set False to require pairing mode for discovery (the app must then
-        # remember the device address).
+        # Discoverable so the app can find a stick it has not used before.
+        # With False only an app that remembers the address can connect.
         self.discoverable = discoverable
         self._on_config_changed = on_config_changed
         self._lock = threading.Lock()
@@ -853,11 +615,6 @@ class BluetoothCommandServer:
         _set_scan_mode(discoverable=self.discoverable)
         _register_sdp_service(self.channel)
 
-    @staticmethod
-    def _wifi_not_set_up() -> bool:
-        from . import wifi_config
-        return not wifi_config.is_wifi_configured()
-
     def is_busy(self) -> bool:
         """True while a request from the app is being handled."""
         handler = self._handler
@@ -869,8 +626,8 @@ class BluetoothCommandServer:
 
         server_socket = None
         try:
-            # The channel may still be held briefly after pairing mode, or the
-            # adapter may not be ready yet: keep trying while we are running.
+            # The channel may still be held briefly by a listener that just
+            # stopped, or the adapter may not be ready yet: keep trying.
             while server_socket is None:
                 if stop.is_set():
                     return
@@ -922,12 +679,9 @@ class BluetoothCommandServer:
 
     def _run(self, stop: threading.Event) -> None:
         log.info("Background Bluetooth command server starting...")
-        # A stick with no WiFi cannot do anything, so its first network is
-        # accepted without the button. Changing it later needs pairing mode.
         handler = CommandHandler(
             led_controller=self.led_controller,
             config_store=self.config_store,
-            allow_wifi=self._wifi_not_set_up,
             on_config_received=self._config_received,
             device_name=self.device_name,
         )
@@ -960,8 +714,7 @@ class BluetoothCommandServer:
         with self._lock:
             server_socket, client_socket = self._server_socket, self._client_socket
         # Hang up on a connected client too: its thread would otherwise sit
-        # in recv() until the idle timeout, still answering as the
-        # background (no WiFi) server while pairing mode is starting.
+        # in recv() until the idle timeout and keep answering after stop().
         if client_socket is not None:
             try:
                 client_socket.shutdown(socket.SHUT_RDWR)

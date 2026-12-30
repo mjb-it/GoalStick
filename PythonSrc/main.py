@@ -8,7 +8,7 @@ import threading
 import time
 import argparse
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Optional
 
 import update_guard  # standard library only: must load even when StickCheck cannot
 
@@ -35,11 +35,7 @@ if __name__ == "__main__":
 from StickCheck import (
     StickCheckScheduler,
     SchedulerConfig,
-    BluetoothServer,
-    BluetoothServerConfig,
     BluetoothCommandServer,
-    LEDController,
-    LEDConfig,
     ConfigStore,
     ButtonHandler,
     ButtonConfig,
@@ -118,8 +114,8 @@ class Service:
         # The watchdog is fed only while is_healthy() holds, so a hung
         # scheduler gets the service restarted.
         self.systemd_watchdog = SystemdWatchdog(health_check=self.is_healthy)
-        self.pairing_in_progress = False
         self._factory_reset_armed_at: Optional[float] = None
+        self._state_before_arming: Optional[DeviceState] = None
         self.service_start_time = self._now()
         self._stop_event = threading.Event()
         self._shutdown_lock = threading.Lock()
@@ -185,42 +181,6 @@ class Service:
     # Button
     # ------------------------------------------------------------------
 
-    def _on_button_hold(self) -> None:
-        if self.pairing_in_progress:
-            log.info("Pairing already in progress, ignoring button hold")
-            return
-
-        self.pairing_in_progress = True
-        log.info("Button held (3s) - initiating Bluetooth pairing...")
-        # The pairing server drives the strip itself (blue blink while waiting,
-        # green flash once the app connects). Park the status LED so its blink
-        # thread cannot overwrite those colours.
-        if self.status_led:
-            self.status_led.set_state(DeviceState.OFF)
-        try:
-            # Stop background BT server to free up the channel
-            if self.bt_command_server and self.bt_command_server.is_running():
-                log.info("Stopping background Bluetooth server for pairing mode...")
-                self.bt_command_server.stop()
-            # Let the socket close and any in-flight status LED pattern finish
-            time.sleep(1)
-
-            run_pairing_mode(self.config,
-                             led_controller=self.scheduler.led_controller if self.scheduler else None,
-                             on_config_changed=self._config_changed)
-        except Exception:
-            log.exception("Pairing mode failed")
-        finally:
-            self.pairing_in_progress = False
-            if self.status_led:
-                # Resume the magenta "needs WiFi" blink if we are still unconfigured
-                self.status_led.set_state(
-                    DeviceState.OFF if is_wifi_configured() else DeviceState.NO_WIFI_CONFIG)
-            # Restart background BT server after pairing
-            if self.bt_command_server and not self._stop_event.is_set():
-                log.info("Restarting background Bluetooth server...")
-                self.bt_command_server.start()
-
     def _on_factory_reset(self) -> None:
         now = self._now()
         elapsed_since_start = now - self.service_start_time
@@ -233,7 +193,7 @@ class Service:
         if armed_at is None or now - armed_at > FACTORY_RESET_ARM_SECONDS:
             log.warning("Factory reset armed")
             log.warning(f"Release the button and hold it again within {FACTORY_RESET_ARM_SECONDS}s to confirm")
-            self._factory_reset_armed_at = now
+            self._arm_factory_reset(now)
             return
         self._factory_reset_armed_at = None
 
@@ -245,10 +205,47 @@ class Service:
         else:
             log.error("Factory reset failed")
 
+    def _arm_factory_reset(self, now: float) -> None:
+        """Remember the first hold and show on the lights that a second one resets."""
+        self._factory_reset_armed_at = now
+        if self.status_led:
+            state = self.status_led.get_state()
+            if state != DeviceState.RESET_ARMED:
+                self._state_before_arming = state
+            self.status_led.set_state(DeviceState.RESET_ARMED)
+        timer = threading.Timer(FACTORY_RESET_ARM_SECONDS, lambda: self._factory_reset_lapsed(now))
+        timer.daemon = True
+        timer.start()
+
+    def _factory_reset_lapsed(self, armed_at: float) -> None:
+        """The second hold did not come: stop signalling. A later arming is left alone."""
+        if self._factory_reset_armed_at != armed_at:
+            return
+        self._factory_reset_armed_at = None
+        log.info("Factory reset was not confirmed - no longer armed")
+        if self.status_led and self.status_led.get_state() == DeviceState.RESET_ARMED:
+            self.status_led.set_state(self._state_before_arming or DeviceState.OFF)
+
+    def _on_connectivity(self, connected: bool) -> None:
+        """Blink red while offline. An armed reset keeps the lights until it is over."""
+        if not self.status_led:
+            return
+        armed = self.status_led.get_state() == DeviceState.RESET_ARMED
+        shown = self._state_before_arming if armed else self.status_led.get_state()
+        if connected:
+            if shown != DeviceState.NO_NETWORK:
+                return
+            shown = DeviceState.OFF
+        else:
+            shown = DeviceState.NO_NETWORK
+        if armed:
+            self._state_before_arming = shown
+        else:
+            self.status_led.set_state(shown)
+
     def setup_button_handler(self):
         btn_config = ButtonConfig(
-            gpio_pin=self.config.pairing_button_pin,
-            hold_time=self.config.pairing_button_hold_time,
+            gpio_pin=self.config.button_pin,
             long_hold_time=self.config.factory_reset_hold_time
         )
         handler = ButtonHandler(config=btn_config)
@@ -257,27 +254,25 @@ class Service:
         try:
             import RPi.GPIO as GPIO
             GPIO.setmode(GPIO.BCM)
-            GPIO.setup(self.config.pairing_button_pin, GPIO.IN, pull_up_down=GPIO.PUD_UP)
-            if GPIO.input(self.config.pairing_button_pin) == GPIO.LOW:
-                log.warning(f"WARNING: Button on GPIO {self.config.pairing_button_pin} is PRESSED at startup!")
+            GPIO.setup(self.config.button_pin, GPIO.IN, pull_up_down=GPIO.PUD_UP)
+            if GPIO.input(self.config.button_pin) == GPIO.LOW:
+                log.warning(f"WARNING: Button on GPIO {self.config.button_pin} is PRESSED at startup!")
                 log.warning("This may indicate a stuck button or floating GPIO pin.")
                 log.warning(f"Factory reset is DISABLED for {FACTORY_RESET_MIN_UPTIME} seconds to prevent accidental reset.")
             else:
-                log.info(f"Button on GPIO {self.config.pairing_button_pin} is in normal state (released)")
+                log.info(f"Button on GPIO {self.config.button_pin} is in normal state (released)")
         except Exception as e:
             log.debug(f"Could not check initial button state: {e}")
 
-        handler.set_on_hold(self._on_button_hold)
         handler.set_on_long_hold(self._on_factory_reset)
 
         if handler.start():
-            log.info(f"Button handler started on GPIO {self.config.pairing_button_pin}")
-            log.info(f"  - Hold {self.config.pairing_button_hold_time}s for pairing mode")
-            log.info(f"  - Hold {self.config.factory_reset_hold_time}s for factory reset")
-            log.info(f"  - Factory reset requires {FACTORY_RESET_MIN_UPTIME}s uptime + double confirmation")
+            log.info(f"Button handler started on GPIO {self.config.button_pin}")
+            log.info(f"  - Hold {self.config.factory_reset_hold_time}s, release, hold again for factory reset")
+            log.info(f"  - Factory reset requires {FACTORY_RESET_MIN_UPTIME}s uptime")
             self.button_handler = handler
         else:
-            log.warning("Button handler could not start - pairing via button disabled")
+            log.warning("Button handler could not start - factory reset by button is unavailable")
             self.button_handler = None
         return self.button_handler
 
@@ -290,9 +285,9 @@ class Service:
         No WiFi configured: blink magenta until the app has sent a network.
 
         Returns True once WiFi is set up, False if the service is stopping.
-        The Bluetooth listener is already running and accepts a first
-        network without the button; the same process then carries on, so the
-        app's connection is not cut off.
+        The Bluetooth listener is already running and takes the network
+        from the app; the same process then carries on, so the app's
+        connection is not cut off.
         """
         log.warning("WiFi not configured - waiting for Bluetooth setup")
         self.status_led.set_state(DeviceState.NO_WIFI_CONFIG)
@@ -302,7 +297,7 @@ class Service:
             # A profile exists from the moment a join is attempted and is
             # removed again if it fails, so wait until nothing is in flight.
             server = self.bt_command_server
-            if self.pairing_in_progress or (server and server.is_busy()):
+            if server and server.is_busy():
                 continue
             if is_wifi_configured():
                 log.info("WiFi now configured - starting normal operation")
@@ -342,14 +337,7 @@ class Service:
             self.scheduler.set_status_led(self.status_led)
 
             # Network watchdog: restarts WiFi, then reboots (with a cap) if offline
-            def on_connectivity(connected: bool):
-                if connected:
-                    if self.status_led.get_state() == DeviceState.NO_NETWORK:
-                        self.status_led.set_state(DeviceState.OFF)
-                else:
-                    self.status_led.set_state(DeviceState.NO_NETWORK)
-
-            self.network_watchdog = NetworkWatchdog(on_connectivity_change=on_connectivity)
+            self.network_watchdog = NetworkWatchdog(on_connectivity_change=self._on_connectivity)
             self.network_watchdog.start()
 
             # Flash yellow to indicate boot sequence complete
@@ -371,44 +359,6 @@ class Service:
             self.shutdown()
 
 
-def run_pairing_mode(config: SchedulerConfig, led_controller=None,
-                     on_config_changed: Optional[Callable[[], None]] = None) -> bool:
-    log.info("Entering Bluetooth pairing mode...")
-
-    if led_controller is None:
-        led_config = LEDConfig(
-            serial_port=config.serial_port,
-            baud_rate=config.serial_baud_rate
-        )
-        led_controller = LEDController(
-            config=led_config,
-            team_colors_path=config.team_colors_path
-        )
-
-    bt_config = BluetoothServerConfig(
-        device_name=config.bluetooth_device_name,
-        timeout=config.bluetooth_pairing_timeout
-    )
-    server = BluetoothServer(config=bt_config, led_controller=led_controller)
-
-    def on_config_received(received_config):
-        # The server has already validated and saved team/delay/WiFi.
-        log.info(f"Received configuration - Team: {received_config.team_abbr}"
-                 + (f", WiFi SSID: {received_config.wifi_ssid}" if received_config.wifi_ssid else ""))
-        if on_config_changed:
-            on_config_changed()
-
-    server.set_config_callback(on_config_received)
-
-    paired = server.start()
-    if paired:
-        log.info("Bluetooth pairing complete"
-                 + ("" if server.last_received_config else " (no configuration sent)"))
-        return True
-    log.warning("Bluetooth pairing timed out or failed")
-    return False
-
-
 def build_config() -> SchedulerConfig:
     return SchedulerConfig(
         check_interval=LIVE_POLL_SECONDS,
@@ -418,7 +368,6 @@ def build_config() -> SchedulerConfig:
 
 def main():
     parser = argparse.ArgumentParser(description="GoalStick - NHL Goal Light Controller")
-    parser.add_argument("--pair", action="store_true", help="Enter Bluetooth pairing mode")
     parser.add_argument("--team", type=str, help="Set team abbreviation (e.g., WSH, TOR, NYR)")
     parser.add_argument("--show-team", action="store_true", help="Show currently configured team")
     args = parser.parse_args()
@@ -436,15 +385,6 @@ def main():
             print("Failed to save team configuration (expected a 2-3 letter abbreviation)")
             sys.exit(1)
         return
-
-    if args.pair:
-        watchdog = SystemdWatchdog()
-        watchdog.start()
-        try:
-            success = run_pairing_mode(config)
-        finally:
-            watchdog.stop()
-        sys.exit(0 if success else 1)
 
     service = Service(config)
     service.install_signal_handlers()

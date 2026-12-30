@@ -37,15 +37,19 @@ Python service for monitoring NHL games and triggering LED celebrations on a Ras
 | GND       | Ground   | GND |
 | VIN (5V)  | Power    | 5V (or external PSU for long strips) |
 
-### Button (Pairing/Reset)
+### Button (factory reset)
 
 | Pi Zero 2W Pin | Function |
 |----------------|----------|
 | GPIO 17        | Button (one side) |
 | GND            | Button (other side) |
 
-- **Hold 3 seconds**: Unlock WiFi changes from the app ("pairing mode")
-- **Hold 10 seconds**: Factory reset (clears WiFi, Bluetooth, config)
+- **Hold 10 seconds, release, hold 10 seconds again within a minute**:
+  factory reset (clears WiFi, Bluetooth, config). The strip blinks white
+  after the first hold for as long as the second one is being waited for.
+
+The button does nothing else. Connecting the app and changing WiFi do not
+need it.
 
 ### Status Indicator (via LED Strip)
 
@@ -58,9 +62,7 @@ The LED strip is used for status indication. No separate status LED needed.
 | Off | - | Normal operation |
 | Yellow | Solid | Booting |
 | Magenta | Slow blink | WiFi not configured - open the app, it asks for the network |
-| Blue | Slow blink | Button was held - waiting for the app, which may now change WiFi |
-| Green | Flash, then off | App connected - WiFi can be changed from it |
-| Red | Flash, then off | Nothing connected before the timeout |
+| White | Fast blink | Factory reset armed - hold the button 10 seconds again to wipe the stick |
 | Cyan | Slow blink | Updating |
 | Red | Solid | Error |
 | Red | Fast blink | No network connectivity |
@@ -228,8 +230,6 @@ python main.py
 # Specify team
 python main.py --team WSH
 
-# Enter pairing mode
-python main.py --pair
 
 # Show current team
 python main.py --show-team
@@ -355,7 +355,7 @@ JSON object followed by `
 | `ping` | app → Pi | Replies `{"status":"ok","type":"pong"}` |
 | `get_config` | app → Pi | Returns `name`, `team_abbr`, `celebration_delay_seconds`, `ip_address`, `wifi_configured`, `wifi_ssid`, `wifi_change_allowed` |
 | `test_goal` | app → Pi | Fires a celebration; rate-limited to one per 3s |
-| `config` | app → Pi | `team_abbr`, `celebration_delay_seconds`, and `wifi_ssid`/`wifi_password` when `wifi_change_allowed` |
+| `config` | app → Pi | `team_abbr`, `celebration_delay_seconds`, and `wifi_ssid`/`wifi_password` to set or change the network |
 
 Validation on the Pi: team abbreviations must be 2-3 letters and present in
 `team_colors.json`; delays are clamped to 0-180s; SSIDs must be 1-32 bytes
@@ -363,18 +363,14 @@ with no control characters; passphrases must be 8-63 printable ASCII
 characters or a 64-hex PSK. Messages over 4 KB or non-UTF-8 data close the
 connection.
 
-Two servers share this protocol:
-- **Everyday server** (always on, also before WiFi is set up): accepts
-  `ping`, `get_config`, `test_goal` and team/delay changes. It accepts WiFi
-  credentials only while the stick has no WiFi at all, which is how a new
-  stick gets its first network without anyone touching it.
-- **Pairing mode** (button hold 3s or `main.py --pair`): replaces the
-  everyday server until the app disconnects, and accepts WiFi credentials.
-  This is the only way to change the WiFi of a stick that already has one,
-  so physical access to the button is the gate.
+One server speaks this protocol. It is always on, also before WiFi is set
+up, and accepts every command, a WiFi change included. There is no pairing
+mode: any phone in Bluetooth range can change a stick's team, delay and
+WiFi network. The WiFi password is never sent back.
 
-`wifi_change_allowed` in `get_config` says which of the two the app is
-talking to; the app shows "hold the button" until it turns true.
+`wifi_change_allowed` in `get_config` is always true. It is still reported
+because the app keeps its WiFi fields locked while a stick reports false,
+which sticks on older code do until their button is held.
 
 Each stick names itself `GoalStick-XXXX` (the last four characters of its
 Bluetooth address) every time it starts listening, whatever its hostname.
@@ -382,7 +378,7 @@ The app recognises a stick it has never seen by that name, and remembers
 sticks by address after that.
 
 The stick never accepts a pairing (`bluetoothctl pairable off`), and every
-start of either server removes any that exist. The app does not pair: its
+start of the listener removes any that exist. The app does not pair: its
 connection asks for no bonding, which the kernel accepts regardless. What is
 refused is a pairing started from Android's Bluetooth settings. Such a
 pairing leaves a key on both sides, and once one side loses it the
@@ -504,15 +500,12 @@ How the connection is meant to behave:
 - The stick listens all the time and stays discoverable, with or without
   WiFi, so the app finds it and connects without the button. The app
   remembers every stick it has connected to and reconnects by itself.
-- A stick without WiFi (magenta blink) takes its first network from the app
-  without the button. Changing WiFi later needs the button: hold it 3
-  seconds until it blinks blue.
+- A stick without WiFi (magenta blink) takes its first network from the
+  app, and the app can change the network later the same way. The button
+  is not involved.
 - The stick serves one phone at a time and hangs up on one that has been
   silent for 60 seconds. The app reopens the link on the next tap, so this is
   not visible; a second phone may have to wait up to a minute.
-- Entering pairing mode drops the app's connection (the pairing listener
-  replaces the everyday one). The app reconnects by itself within a few
-  seconds.
 - The stick cannot be paired from Android's Bluetooth settings: it refuses,
   and removes any pairing left from before. If the phone still lists the
   stick as paired, the app says so; "Forget" it in the phone's Bluetooth

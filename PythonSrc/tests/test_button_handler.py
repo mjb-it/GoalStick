@@ -13,19 +13,19 @@ class TestButtonConfig:
     def test_default_values(self):
         config = ButtonConfig()
         assert config.gpio_pin == 17
-        assert config.hold_time == 3.0
+        assert config.long_hold_time == 10.0
         assert config.debounce_time == 0.05
         assert config.pull_up is True
     
     def test_custom_values(self):
         config = ButtonConfig(
             gpio_pin=22,
-            hold_time=5.0,
+            long_hold_time=5.0,
             debounce_time=0.1,
             pull_up=False
         )
         assert config.gpio_pin == 22
-        assert config.hold_time == 5.0
+        assert config.long_hold_time == 5.0
         assert config.debounce_time == 0.1
         assert config.pull_up is False
 
@@ -43,14 +43,6 @@ class TestButtonHandler:
         assert handler._running is False
         assert handler._button_state == ButtonState.RELEASED
         assert handler._press_start_time is None
-    
-    def test_set_on_hold_callback(self):
-        handler = ButtonHandler()
-        callback = MagicMock()
-        
-        handler.set_on_hold(callback)
-        
-        assert handler._on_hold_callback == callback
     
     def test_set_on_press_callback(self):
         handler = ButtonHandler()
@@ -145,10 +137,9 @@ class TestHoldTiming:
         jumping = iter(range(0, 10**9, 100000))
         monkeypatch.setattr(bh.time, "time", lambda: float(next(jumping)))
 
-        handler = ButtonHandler(ButtonConfig(hold_time=30, long_hold_time=60, debounce_time=0.005))
+        handler = ButtonHandler(ButtonConfig(long_hold_time=60, debounce_time=0.005))
         monkeypatch.setattr(handler, "_is_button_pressed", lambda: True)
         fired = []
-        handler.set_on_hold(lambda: fired.append("hold"))
         handler.set_on_long_hold(lambda: fired.append("long"))
 
         handler._running = True
@@ -158,3 +149,51 @@ class TestHoldTiming:
         handler._running = False
         thread.join(timeout=1)
         assert fired == []
+
+
+class TestTheButtonHasOneJob:
+    """The button only resets the stick; a shorter hold used to start pairing mode."""
+
+    @staticmethod
+    def hold(handler, seconds):
+        import threading
+        import time as real_time
+        pressed = [True]
+        handler._is_button_pressed = lambda: pressed[0]
+        handler._running = True
+        thread = threading.Thread(target=handler._monitor_loop, daemon=True)
+        thread.start()
+        real_time.sleep(seconds)
+        pressed[0] = False
+        real_time.sleep(0.05)
+        handler._running = False
+        thread.join(timeout=1)
+
+    def test_a_hold_shorter_than_the_reset_hold_does_nothing(self, caplog, monkeypatch):
+        import StickCheck.button_handler as bh
+        # Each look at the clock is a quarter second later, up to 8 seconds:
+        # past the old 3 second pairing hold, short of the 10 second reset.
+        ticks = iter(min(i * 0.25, 8.0) for i in range(10**6))
+        monkeypatch.setattr(bh.time, "monotonic", lambda: next(ticks))
+        handler = ButtonHandler(ButtonConfig(debounce_time=0.002))
+        fired = []
+        handler.set_on_long_hold(lambda: fired.append("reset"))
+
+        with caplog.at_level("INFO"):
+            self.hold(handler, 0.2)
+
+        assert fired == []
+        assert "triggering" not in caplog.text
+
+    def test_the_reset_hold_fires_once(self):
+        handler = ButtonHandler(ButtonConfig(long_hold_time=0.05, debounce_time=0.005))
+        fired = []
+        handler.set_on_long_hold(lambda: fired.append("reset"))
+
+        self.hold(handler, 0.25)
+
+        assert fired == ["reset"]
+
+    def test_there_is_no_shorter_hold_to_configure(self):
+        assert not hasattr(ButtonConfig(), "hold_time")
+        assert not hasattr(ButtonHandler(), "set_on_hold")
