@@ -9,6 +9,7 @@ from typing import List, Optional
 from dataclasses import dataclass
 from . import maintenance
 from .scorekeeper import GameSchedule, ScoreKeeper, NoGamesToday, EASTERN_TZ
+from .game_clock import GameClock, celebration_wait
 from .led_controller import LEDController, LEDConfig
 from .config_store import ConfigStore
 from .esp32_reset import ESP32Reset, ResetConfig
@@ -40,6 +41,11 @@ SCHEDULE_RETRY_INITIAL_SECONDS = 15
 SCHEDULE_RETRY_MAX_SECONDS = 300
 # Longest wait between score checks while the API is failing.
 MAX_POLL_BACKOFF_SECONDS = 30
+# While waiting for the game, check as often as during it from the scheduled
+# start until this long after: the puck usually drops 5-15 minutes late, and
+# the game clock must be seen running in the opening seconds for a period
+# start to be placed (see game_clock.py).
+FAST_START_CHECK_MINUTES = 30
 # Stop monitoring this long after the scheduled start even if the game never
 # reports a final state, so a stuck game cannot swallow the following days.
 MAX_GAME_HOURS = 6
@@ -175,6 +181,9 @@ class StickCheckScheduler:
         self._restart_cycle = threading.Event()
         self._last_beat = self._monotonic()
         self._celebration_timers: List[threading.Timer] = []
+        # Works out when goals and period starts really happened. Shared
+        # with the Bluetooth server, which asks it about period starts.
+        self.game_clock = GameClock()
         self._last_celebration: Optional[float] = None
 
         # Status LED (set externally via set_status_led)
@@ -248,7 +257,7 @@ class StickCheckScheduler:
     def notify_config_changed(self) -> None:
         """
         Called when the app saved new settings. A new team needs a new
-        schedule; the celebration delay is read fresh at every goal.
+        schedule; the TV delay is read fresh at every goal.
         """
         if self._team_pinned:
             return
@@ -365,7 +374,12 @@ class StickCheckScheduler:
                 self.game_schedule = GameSchedule(team)
                 self.game_team = team
                 if self.game_schedule.my_game_today:
-                    self.scorekeeper = ScoreKeeper(self.game_schedule.my_game_today)
+                    self.scorekeeper = ScoreKeeper(
+                        self.game_schedule.my_game_today,
+                        game_clock=self.game_clock,
+                        fresh_feed=True,
+                        monotonic=self._monotonic,
+                    )
                     game = self.game_schedule.my_game_today
                     game_time = datetime.fromtimestamp(game.scheduled_timestamp, tz=EASTERN_TZ).strftime('%I:%M %p %Z')
                     log.info(f"Found game today: {game.away_team} vs {game.home_team} at {game_time}")
@@ -452,15 +466,48 @@ class StickCheckScheduler:
             log.exception("Celebration failed")
 
     def _celebrate(self, team: str, delay: float) -> None:
-        """Celebrate now, or after the broadcast delay without holding up the score checks."""
+        """Celebrate now, or after `delay` seconds without holding up the score checks."""
         if delay <= 0:
             self._fire_celebration(team)
             return
-        log.info(f"Waiting {delay}s for broadcast delay...")
         timer = threading.Timer(delay, self._fire_celebration, args=(team,))
         timer.daemon = True
         timer.start()
         self._celebration_timers.append(timer)
+
+    def _celebration_wait(self) -> float:
+        """
+        How long to hold the celebration of the goal just found, so that it
+        lands when the goal shows on the TV (see game_clock.py).
+        """
+        tv_delay = self.config_store.get_celebration_delay()
+        goal_at = self.scorekeeper.last_goal_time
+        now = self._monotonic()
+        wait = celebration_wait(now, goal_at, tv_delay)
+        if goal_at is None:
+            log.info(f"Goal could not be placed on the game clock - TV delay {tv_delay}s, "
+                     f"celebrating in {wait:.0f}s")
+        else:
+            log.info(f"Goal was scored {now - goal_at:.0f}s ago - TV delay {tv_delay}s, "
+                     f"celebrating in {wait:.0f}s")
+        return wait
+
+    def _poll_wait(self, wait: float) -> float:
+        """
+        `wait`, stretched while the API is failing so an outage or a rate
+        limit is not hammered twice a second.
+        """
+        errors = self.scorekeeper.consecutive_errors
+        if errors:
+            wait = min(MAX_POLL_BACKOFF_SECONDS, max(wait, 1.0) * (2 ** min(errors, 8)))
+        return wait
+
+    def _pre_game_interval(self) -> float:
+        """Seconds between checks while waiting for the game to start."""
+        start = self.scorekeeper.my_game.scheduled_timestamp
+        if start <= self._wall_time() <= start + FAST_START_CHECK_MINUTES * 60:
+            return self.config.check_interval
+        return self.config.pre_game_check_interval
 
     def _finish_celebrations(self) -> None:
         """
@@ -508,7 +555,7 @@ class StickCheckScheduler:
                     goals_detected += 1
                     game = self.scorekeeper.my_game
                     log.info(f"GOAL! {game.away_team} vs {game.home_team} - Goal #{goals_detected}")
-                    self._celebrate(team, self.config_store.get_celebration_delay())
+                    self._celebrate(team, self._celebration_wait())
 
                 if check_count % 30 == 0:
                     log.info(f"Monitoring... (score: {self.scorekeeper.last_score})")
@@ -520,13 +567,7 @@ class StickCheckScheduler:
                     log.warning(f"Game not final {MAX_GAME_HOURS}h after its start - giving up on it")
                     break
 
-                # Back off while the API is failing so an outage or a rate
-                # limit is not hammered twice a second.
-                errors = self.scorekeeper.consecutive_errors
-                wait = self.config.check_interval
-                if errors:
-                    wait = min(MAX_POLL_BACKOFF_SECONDS, max(wait, 1.0) * (2 ** min(errors, 8)))
-                self._sleep(wait)
+                self._sleep(self._poll_wait(self.config.check_interval))
         finally:
             self._finish_celebrations()
             # Clean up LED controller
@@ -543,7 +584,8 @@ class StickCheckScheduler:
         if not self.scorekeeper:
             return False
 
-        log.info(f"Waiting for game to start (checking every {self.config.pre_game_check_interval:.0f} seconds)...")
+        log.info(f"Waiting for game to start (checking every {self.config.pre_game_check_interval:.0f} seconds, "
+                 f"every {self.config.check_interval:.0f} around the scheduled start)...")
         # Measured against the clock rather than counted in checks, so a
         # network outage around puck drop does not use up the allowance.
         deadline = (self.scorekeeper.my_game.scheduled_timestamp
@@ -559,7 +601,7 @@ class StickCheckScheduler:
             if self._wall_time() > deadline:
                 log.warning("Game did not start within expected time")
                 return False
-            self._sleep(self.config.pre_game_check_interval)
+            self._sleep(self._poll_wait(self._pre_game_interval()))
 
         return False
 

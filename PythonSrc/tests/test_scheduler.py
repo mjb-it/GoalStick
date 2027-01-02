@@ -22,7 +22,7 @@ def scheduler(monkeypatch):
     monkeypatch.setattr(sched_mod, "ConfigStore", lambda: store)
     monkeypatch.setattr(sched_mod, "LEDController", lambda **kw: MagicMock())
     monkeypatch.setattr(sched_mod, "ESP32Reset", lambda **kw: MagicMock())
-    s = StickCheckScheduler(SchedulerConfig(pre_game_check_interval=0.01, time_sync_timeout=0))
+    s = StickCheckScheduler(SchedulerConfig(pre_game_check_interval=0.01, check_interval=0.01, time_sync_timeout=0))
     s.running = True
     s.store = store
     return s
@@ -95,14 +95,14 @@ class TestSleep:
 
 class TestWaitForGameStart:
     def test_returns_when_live(self, scheduler):
-        scheduler.scorekeeper = MagicMock()
+        scheduler.scorekeeper = MagicMock(consecutive_errors=0)
         scheduler.scorekeeper.my_game.scheduled_timestamp = time.time()
         scheduler.scorekeeper.is_in_play.side_effect = [False, True]
         scheduler.scorekeeper.has_ended = False
         assert scheduler._wait_for_game_start() is True
 
     def test_bails_out_when_game_ended(self, scheduler):
-        scheduler.scorekeeper = MagicMock()
+        scheduler.scorekeeper = MagicMock(consecutive_errors=0)
         scheduler.scorekeeper.my_game.scheduled_timestamp = time.time()
         scheduler.scorekeeper.is_in_play.return_value = False
         scheduler.scorekeeper.has_ended = True
@@ -112,7 +112,7 @@ class TestWaitForGameStart:
     def test_gives_up_when_start_is_long_overdue(self, scheduler, monkeypatch):
         clock = FakeClock(scheduler, monkeypatch)
         monkeypatch.setattr(scheduler, "_sleep", lambda s: clock.advance(60))
-        scheduler.scorekeeper = MagicMock()
+        scheduler.scorekeeper = MagicMock(consecutive_errors=0)
         start = clock.wall
         scheduler.scorekeeper.my_game.scheduled_timestamp = start
         scheduler.scorekeeper.is_in_play.return_value = False
@@ -125,11 +125,126 @@ class TestWaitForGameStart:
         # 90 minutes late (weather, a long earlier game): still our game.
         clock = FakeClock(scheduler, monkeypatch)
         monkeypatch.setattr(scheduler, "_sleep", lambda s: clock.advance(60))
-        scheduler.scorekeeper = MagicMock()
+        scheduler.scorekeeper = MagicMock(consecutive_errors=0)
         scheduler.scorekeeper.my_game.scheduled_timestamp = clock.wall
         scheduler.scorekeeper.is_in_play.side_effect = [False] * 90 + [True]
         scheduler.scorekeeper.has_ended = False
         assert scheduler._wait_for_game_start() is True
+
+
+class TestPreGameChecks:
+    """Around the scheduled start the checks are fast, so the opening seconds of the clock are seen."""
+
+    @pytest.fixture
+    def waiting(self, scheduler, monkeypatch):
+        scheduler.config.check_interval = 2.0
+        scheduler.config.pre_game_check_interval = 30.0
+        self.clock = FakeClock(scheduler, monkeypatch)
+        self.sleeps = []
+
+        def fake_sleep(seconds):
+            self.sleeps.append((self.clock.wall - self.start, seconds))
+            self.clock.advance(seconds)
+
+        monkeypatch.setattr(scheduler, "_sleep", fake_sleep)
+        self.start = self.clock.wall + 300  # woken 5 minutes before the game
+        keeper = MagicMock(consecutive_errors=0, has_ended=False)
+        keeper.my_game.scheduled_timestamp = self.start
+        keeper.is_in_play.return_value = False
+        scheduler.scorekeeper = keeper
+        return scheduler
+
+    def test_slow_before_the_scheduled_start_fast_after_it(self, waiting):
+        waiting._wait_for_game_start()  # gives up after MAX_WAIT_FOR_START_MINUTES
+        before = {s for at, s in self.sleeps if at < 0}
+        opening = {s for at, s in self.sleeps if 0 <= at <= 30 * 60 - 2}
+        late = {s for at, s in self.sleeps if at > 30 * 60 + 30}
+        assert before == {30.0}
+        assert opening == {2.0}
+        assert late == {30.0}
+
+    def test_fast_checks_back_off_while_the_api_is_failing(self, waiting):
+        self.clock.advance(300)
+        waiting.scorekeeper.consecutive_errors = 3
+        waiting.scorekeeper.is_in_play.side_effect = [False, True]
+        assert waiting._wait_for_game_start() is True
+        assert self.sleeps[0][1] == 16.0
+
+
+class TestGoalTiming:
+    """The lights are aimed at the moment the goal shows on the TV, 3 s late."""
+
+    @pytest.fixture
+    def live(self, scheduler, monkeypatch):
+        self.clock = FakeClock(scheduler, monkeypatch)
+        monkeypatch.setattr(scheduler, "_sleep", lambda s: self.clock.advance(s))
+        monkeypatch.setattr(scheduler, "_ensure_esp32_ready", lambda: True)
+        self.timers = []
+        test = self
+
+        class FakeTimer:
+            daemon = False
+
+            def __init__(self, delay, fn, args=()):
+                test.timers.append(delay)
+
+            def start(self): pass
+            def cancel(self): pass
+            def is_alive(self): return False
+            def join(self, timeout=None): pass
+
+        monkeypatch.setattr(sched_mod.threading, "Timer", FakeTimer)
+        keeper = MagicMock(consecutive_errors=0, last_score=0, last_goal_time=None)
+        keeper.my_game = game_at(self.clock.wall)
+        keeper.check_for_goal.side_effect = [(True, True), (False, False)]
+        scheduler.scorekeeper = keeper
+        scheduler.game_team = "WSH"
+        return scheduler
+
+    def test_goal_placed_on_the_clock(self, live):
+        # Scored 27 s before the stick noticed; the TV is 40 s behind the game.
+        live.store.get_celebration_delay.return_value = 40
+        live.scorekeeper.last_goal_time = self.clock.mono - 27
+        live._monitor_live_game()
+        assert self.timers == [40 + 3 - 27]
+
+    def test_goal_already_on_the_tv_fires_at_once(self, live):
+        live.store.get_celebration_delay.return_value = 20
+        live.scorekeeper.last_goal_time = self.clock.mono - 27
+        live._monitor_live_game()
+        assert self.timers == []
+        live.led_controller.celebrate.assert_called_once_with("WSH")
+
+    def test_goal_that_could_not_be_placed(self, live):
+        live.store.get_celebration_delay.return_value = 40
+        live._monitor_live_game()
+        assert self.timers == [40 + 3 - 25]
+
+    def test_no_delay_fires_at_once(self, live):
+        live.store.get_celebration_delay.return_value = 0
+        live.scorekeeper.last_goal_time = self.clock.mono - 1
+        live._monitor_live_game()
+        assert self.timers == []
+        live.led_controller.celebrate.assert_called_once_with("WSH")
+
+
+class TestGameClockWiring:
+    def test_scorekeeper_shares_the_schedulers_clock(self, scheduler, monkeypatch):
+        made = {}
+
+        def fake_keeper(game, **kwargs):
+            made.update(kwargs, game=game)
+            return MagicMock()
+
+        schedule = MagicMock()
+        schedule.my_game_today = game_at(time.time())
+        monkeypatch.setattr(sched_mod, "GameSchedule", lambda team: schedule)
+        monkeypatch.setattr(sched_mod, "ScoreKeeper", fake_keeper)
+        monkeypatch.setattr(scheduler, "_monotonic", lambda: 42.0)
+        assert scheduler._setup_today_game() is True
+        assert made["game_clock"] is scheduler.game_clock
+        assert made["fresh_feed"] is True
+        assert made["monotonic"]() == 42.0
 
 
 def game_at(ts, away="TOR", home="WSH"):
@@ -236,6 +351,7 @@ class TestMonitorLiveGame:
         keeper.my_game = game_at(self.clock.wall)
         keeper.consecutive_errors = 0
         keeper.last_score = 0
+        keeper.last_goal_time = None
         scheduler.scorekeeper = keeper
         scheduler.game_team = "WSH"
         return scheduler
@@ -283,8 +399,8 @@ class TestMonitorLiveGame:
         monkeypatch.setattr(sched_mod.threading, "Timer", FakeTimer)
         live.scorekeeper.check_for_goal.side_effect = [(True, True), (False, False)]
         live._monitor_live_game()
-        assert 30 not in self.sleeps
-        assert timers[0][0] == 30
+        assert timers[0][0] == 30 + 3 - 25  # goal not placed: the feed's usual lag is assumed
+        assert timers[0][0] not in self.sleeps
         live.led_controller.celebrate.assert_not_called()  # the timer does it
 
     def test_final_goal_celebration_is_not_cut_short(self, live):
