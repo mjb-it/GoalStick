@@ -63,8 +63,10 @@
     <string name="hint_ssid">WiFi Network Name (SSID)</string>
     <string name="hint_password">WiFi Password</string>
     <string name="section_team">Select Your Team</string>
-    <string name="section_delay">Broadcast Delay (seconds)</string>
-    <string name="delay_help">Delay the light celebration to sync with your TV broadcast</string>
+    <string name="section_delay">TV Delay (seconds)</string>
+    <string name="delay_help">How far your TV is behind the live game. The lights wait this long after a goal is scored.</string>
+    <string name="button_puck_drop">Puck dropped</string>
+    <string name="puck_drop_help">Tap when a period starts on your TV to set the delay.</string>
     <string name="error_ssid_required">WiFi network name required</string>
     <string name="error_ssid_length">Network names are at most 32 characters</string>
     <string name="error_password_length">Password must be 8 to 63 characters</string>
@@ -86,4 +88,8 @@
     <string name="toast_needs_button">The stick only accepts a WiFi change after its button has been held for 3 seconds (it blinks blue).</string>
     <string name="toast_join_failed">The stick couldn\'t join that network. Check the name and password.</string>
     <string name="toast_too_fast">Give it a few seconds between tests.</string>
+    <string name="toast_delay_synced">TV delay set to %1$d s.</string>
+    <string name="toast_no_period_start">The stick hasn\'t seen a period start in the last 3 minutes. Try again at the next one.</string>
+    <string name="toast_tap_too_old">That tap took too long to reach the stick. Try again at the next period.</string>
+    <string name="toast_needs_update">Update the stick to use this.</string>
 </resources>

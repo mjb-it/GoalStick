@@ -7,7 +7,10 @@ Android companion app for the GoalStick NHL goal celebration light system.
 - Finds the GoalStick over Bluetooth (classic RFCOMM / SPP)
 - Remembers every GoalStick it has connected to and reconnects by itself
 - Sets up a new stick's WiFi and changes it later
-- Sets the team and broadcast delay at any time
+- Sets the team and the TV delay at any time
+- **Puck dropped**: tap it when a period starts on your TV and the stick
+  works out how far the TV is behind the game (the stick knows when the
+  period really started)
 - Fires a test celebration
 - Shows the Pi's IP address once it is online
 

@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.View
 import android.widget.ArrayAdapter
@@ -82,6 +83,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var delaySeekBar: SeekBar
     private lateinit var delayValueText: TextView
     private lateinit var saveButton: Button
+    private lateinit var puckDropButton: Button
     private lateinit var testGoalButton: Button
     private lateinit var configProgressBar: ProgressBar
 
@@ -175,6 +177,7 @@ class MainActivity : AppCompatActivity() {
         delaySeekBar = findViewById(R.id.delaySeekBar)
         delayValueText = findViewById(R.id.delayValueText)
         saveButton = findViewById(R.id.saveButton)
+        puckDropButton = findViewById(R.id.puckDropButton)
         testGoalButton = findViewById(R.id.testGoalButton)
         configProgressBar = findViewById(R.id.configProgressBar)
 
@@ -194,6 +197,8 @@ class MainActivity : AppCompatActivity() {
         changeWifiButton.setOnClickListener { showWifiDialog() }
         saveButton.setOnClickListener { saveSettings() }
         testGoalButton.setOnClickListener { viewModel.sendTestGoal() }
+        // The time of the tap itself, not of whenever the message gets sent
+        puckDropButton.setOnClickListener { viewModel.puckDropped(SystemClock.elapsedRealtime()) }
 
         delaySeekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
@@ -263,6 +268,9 @@ class MainActivity : AppCompatActivity() {
                         toast(message)
                     }
                     StickReply.TOO_FAST -> toast(getString(R.string.toast_too_fast))
+                    StickReply.NO_PERIOD_START -> toast(getString(R.string.toast_no_period_start))
+                    StickReply.TAP_TOO_OLD -> toast(getString(R.string.toast_tap_too_old))
+                    StickReply.NEEDS_UPDATE -> toast(getString(R.string.toast_needs_update))
                     StickReply.OTHER -> toast(event.message)
                 }
                 render()
@@ -275,6 +283,12 @@ class MainActivity : AppCompatActivity() {
                 render()
             }
             UiEvent.SettingsSaved -> toast(getString(R.string.toast_settings_saved))
+            is UiEvent.DelaySynced -> {
+                // Also when the slider had been moved and not saved
+                shownDelay = event.seconds
+                delaySeekBar.progress = event.seconds.coerceIn(0, delaySeekBar.max)
+                toast(getString(R.string.toast_delay_synced, event.seconds))
+            }
             UiEvent.NothingNewFound -> toast(getString(R.string.toast_nothing_new))
             UiEvent.ScanFailed -> toast(getString(R.string.toast_scan_failed))
         }
@@ -372,6 +386,7 @@ class MainActivity : AppCompatActivity() {
 
         changeWifiButton.isEnabled = !busy
         saveButton.isEnabled = !busy
+        puckDropButton.isEnabled = !busy
         testGoalButton.isEnabled = !busy
         configProgressBar.visibility = if (busy) View.VISIBLE else View.GONE
     }

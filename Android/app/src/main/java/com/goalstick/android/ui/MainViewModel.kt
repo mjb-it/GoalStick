@@ -8,6 +8,7 @@ import com.goalstick.android.bluetooth.BluetoothManager
 import com.goalstick.android.bluetooth.BluetoothManager.ConnectionState
 import com.goalstick.android.bluetooth.KnownStick
 import com.goalstick.android.bluetooth.KnownSticks
+import com.goalstick.android.bluetooth.PuckDrop
 import com.goalstick.android.data.GoalStickConfig
 import com.goalstick.android.data.StickReply
 import kotlinx.coroutines.Job
@@ -58,6 +59,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         /** The stick joined the network it was just given. */
         object WifiSaved : UiEvent()
         object SettingsSaved : UiEvent()
+        /** A "Puck dropped" tap set the TV delay to this many seconds. */
+        data class DelaySynced(val seconds: Int) : UiEvent()
         /** A scan the user asked for found no stick the phone does not already know. */
         object NothingNewFound : UiEvent()
         object ScanFailed : UiEvent()
@@ -355,6 +358,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _events.emit(UiEvent.WifiSaved)
         } else {
             failed(result, "Could not set up WiFi")
+        }
+    }
+
+    /**
+     * The user saw a period start on their TV at [tappedAtMs]
+     * (SystemClock.elapsedRealtime, taken at the tap).
+     */
+    fun puckDropped(tappedAtMs: Long) = act {
+        val result = bluetoothManager.sendPuckDrop(tappedAtMs)
+        val seconds = PuckDrop.delayFrom(result.json)
+        if (result.ok && seconds != null) {
+            refreshConfig()
+            _events.emit(UiEvent.DelaySynced(seconds))
+        } else {
+            failed(result, "Could not set the delay")
         }
     }
 

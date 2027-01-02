@@ -58,6 +58,17 @@ class WifiInputTest {
     }
 
     @Test
+    fun `a puck drop tap the stick could not match is explained`() {
+        assertEquals(StickReply.NO_PERIOD_START, StickReply.of("no recent period start"))
+        assertEquals(StickReply.TAP_TOO_OLD, StickReply.of("invalid age_ms"))
+    }
+
+    @Test
+    fun `a stick too old to know a command says so`() {
+        assertEquals(StickReply.NEEDS_UPDATE, StickReply.of("unknown type"))
+    }
+
+    @Test
     fun `anything else is passed on as it came`() {
         assertEquals(StickReply.OTHER, StickReply.of("unknown team XYZ"))
         assertEquals(StickReply.OTHER, StickReply.of(null))

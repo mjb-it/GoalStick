@@ -11,6 +11,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.ActivityCompat
 import com.goalstick.android.data.GoalStickConfig
@@ -328,6 +329,16 @@ class BluetoothManager(private val context: Context) {
         json: JSONObject,
         timeoutMs: Long = REQUEST_TIMEOUT_MS,
         resendAfterSent: Boolean = true
+    ): CommandResult = request({ json }, timeoutMs, resendAfterSent)
+
+    /**
+     * As above, for a request whose content depends on when it is sent:
+     * [build] is called for each attempt, just before it is written.
+     */
+    private suspend fun request(
+        build: () -> JSONObject,
+        timeoutMs: Long = REQUEST_TIMEOUT_MS,
+        resendAfterSent: Boolean = true
     ): CommandResult = withContext(Dispatchers.IO) {
         ioMutex.withLock {
             if (currentDevice == null) {
@@ -336,7 +347,7 @@ class BluetoothManager(private val context: Context) {
 
             val outcome = exchangeWithReconnect(
                 resendAfterSent = resendAfterSent,
-                attempt = { exchangeOnce(json, timeoutMs) },
+                attempt = { exchangeOnce(build(), timeoutMs) },
                 reconnect = { reopen() }
             )
             when (outcome) {
@@ -500,6 +511,13 @@ class BluetoothManager(private val context: Context) {
     }
 
     suspend fun sendTestGoal(): CommandResult = request(JSONObject().put("type", "test_goal"))
+
+    /**
+     * Tell the stick a period started on the TV at [tappedAtMs]
+     * (SystemClock.elapsedRealtime). It answers with the TV delay it set.
+     */
+    suspend fun sendPuckDrop(tappedAtMs: Long): CommandResult =
+        request({ PuckDrop.message(tappedAtMs, SystemClock.elapsedRealtime()) })
 
     suspend fun getConfig(): GoalStickConfig? {
         val result = request(JSONObject().put("type", "get_config"))

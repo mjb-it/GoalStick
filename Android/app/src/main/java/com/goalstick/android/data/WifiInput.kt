@@ -17,7 +17,14 @@ object WifiInput {
 
 /** The stick's error replies the app has something better to say about. */
 enum class StickReply {
-    NEEDS_BUTTON, JOIN_FAILED, TOO_FAST, OTHER;
+    NEEDS_BUTTON, JOIN_FAILED, TOO_FAST,
+    /** A "Puck dropped" tap that matched no period start the stick knows of. */
+    NO_PERIOD_START,
+    /** A "Puck dropped" tap that reached the stick too late to be used. */
+    TAP_TOO_OLD,
+    /** The stick runs software that does not know the command. */
+    NEEDS_UPDATE,
+    OTHER;
 
     companion object {
         fun of(message: String?): StickReply = when {
@@ -25,6 +32,9 @@ enum class StickReply {
             message.contains("requires pairing mode") -> NEEDS_BUTTON
             message.contains("wifi configuration failed") -> JOIN_FAILED
             message.contains("too many test requests") -> TOO_FAST
+            message.contains("no recent period start") -> NO_PERIOD_START
+            message.contains("invalid age_ms") -> TAP_TOO_OLD
+            message.contains("unknown type") -> NEEDS_UPDATE
             else -> OTHER
         }
     }
