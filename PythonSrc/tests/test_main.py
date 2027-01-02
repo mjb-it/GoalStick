@@ -302,3 +302,11 @@ class TestRunWithoutWifi:
         service.config.bluetooth_device_name = "bench"
         service.run()
         assert seen["device_name"] == "bench"
+
+    def test_the_listener_shares_the_schedulers_game_clock(self, monkeypatch, service, started):
+        # "Puck dropped" in the app is answered from the clock the scheduler feeds.
+        seen = {}
+        monkeypatch.setattr(main, "BluetoothCommandServer", lambda **k: seen.update(k) or MagicMock())
+        monkeypatch.setattr(service, "wait_for_wifi_setup", lambda poll_seconds=5: False)
+        service.run()
+        assert seen["game_clock"] is service.scheduler.game_clock

@@ -320,8 +320,28 @@ Safeguards:
   records the score, so a restart in the middle of a game does not replay
   goals that were already scored. Failed polls back off up to 30s, and
   monitoring ends 6 hours after the scheduled start whatever the API says.
-- **Celebration delay** runs on a timer; polling continues during it, so a
-  second goal inside the delay is not missed.
+- **Goal timing**: the feed shows a goal 10-45s after it was scored, by a
+  different amount every time (the NHL rebuilds it about every 15s and its
+  CDN holds each copy for up to 20s). So a celebration is not timed from
+  when the stick notices the new score. `game_clock.py` keeps the game-clock
+  readings from the feed and works out when the goal was really scored; the
+  lights fire at that moment plus the TV delay, plus 3s (early would spoil
+  the goal, late does not). A goal that cannot be placed on the clock
+  (no reading in that run of the clock, a shootout) is assumed to be 25s
+  old. With a TV delay of 0 the lights fire at once.
+- **TV delay** (`celebration_delay_seconds`, 0-180) is how far the TV is
+  behind the live game. Streams are usually 30-60s behind. A TV less than
+  about 30s behind sees the goal before the feed posts it; the lights are
+  then late and no setting can help.
+- **Fresh feed**: during a game the play-by-play is fetched with a unique
+  query string, which the CDN passes through, so clock readings are about
+  2s old, not up to 20s. After 5 failures in a row the normal cached
+  request is used for the rest of the game.
+- **Around puck drop** (scheduled start to 30 minutes after) the stick
+  checks every 2s, not every 30s, so it sees the clock running in the
+  opening seconds and can place the period start.
+- The celebration wait runs on a timer; polling continues during it, so a
+  second goal inside the wait is not missed.
 - **Team change** in the app takes effect immediately: the day is planned
   again for the new team.
 - **Game states**: `OVER`/`FINAL`/`OFF` and postponed/suspended/cancelled games
@@ -363,6 +383,7 @@ JSON object followed by `
 | `get_config` | app → Pi | Returns `name`, `team_abbr`, `celebration_delay_seconds`, `ip_address`, `wifi_configured`, `wifi_ssid`, `wifi_change_allowed` |
 | `test_goal` | app → Pi | Fires a celebration; rate-limited to one per 3s |
 | `config` | app → Pi | `team_abbr`, `celebration_delay_seconds`, and `wifi_ssid`/`wifi_password` to set or change the network |
+| `puck_drop` | app → Pi | `age_ms`: how long ago the user tapped "Puck dropped" (0-60000). The stick sets the TV delay to the tap time minus the real start of the period and returns it as `celebration_delay_seconds`. Replies `no recent period start` and changes nothing when that is not 0-180s |
 
 Validation on the Pi: team abbreviations must be 2-3 letters and present in
 `team_colors.json`; delays are clamped to 0-180s; SSIDs must be 1-32 bytes

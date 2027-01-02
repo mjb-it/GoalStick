@@ -315,6 +315,7 @@ class Service:
                 config_store=self.scheduler.config_store,
                 on_config_changed=self._config_changed,
                 device_name=self.config.bluetooth_device_name,
+                game_clock=self.scheduler.game_clock,
             )
             self.bt_command_server.start()
             log.info("Background Bluetooth command server started")

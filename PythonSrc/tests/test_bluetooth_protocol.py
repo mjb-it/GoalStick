@@ -104,6 +104,73 @@ def handler(store, led):
     return h
 
 
+class TestPuckDrop:
+    """The app says how long ago "Puck dropped" was tapped; the stick knows when the period really started."""
+
+    @pytest.fixture
+    def tapped(self, store, led):
+        self.clock = MagicMock()
+        self.clock.period_start.return_value = 1000.0
+        self.now = 1042.0
+        return CommandHandler(led_controller=led, config_store=store,
+                              game_clock=self.clock, monotonic=lambda: self.now)
+
+    def test_sets_the_delay_to_tap_minus_period_start(self, tapped, store):
+        # Tapped 1.5 s ago, 40.5 s after the puck really dropped.
+        resp = tapped.handle({"type": "puck_drop", "age_ms": 1500})
+        assert resp == {"status": "ok", "celebration_delay_seconds": 40}
+        assert store.get_celebration_delay() == 40
+
+    def test_rounds_to_the_nearest_second(self, tapped, store):
+        assert tapped.handle({"type": "puck_drop", "age_ms": 400})["celebration_delay_seconds"] == 42
+        self.now = 1000.3
+        assert tapped.handle({"type": "puck_drop", "age_ms": 0})["celebration_delay_seconds"] == 0
+
+    def test_leaves_the_team_alone(self, tapped, store):
+        store.update(team_abbr="TOR")
+        tapped.handle({"type": "puck_drop", "age_ms": 0})
+        assert store.get_team() == "TOR"
+
+    def test_no_period_start_known(self, tapped, store):
+        store.update(celebration_delay_seconds=17)
+        self.clock.period_start.return_value = None
+        resp = tapped.handle({"type": "puck_drop", "age_ms": 0})
+        assert resp == {"status": "error", "message": "no recent period start"}
+        assert store.get_celebration_delay() == 17
+
+    def test_period_start_too_long_ago(self, tapped, store):
+        store.update(celebration_delay_seconds=17)
+        self.now = 1000.0 + 181
+        assert tapped.handle({"type": "puck_drop", "age_ms": 0})["message"] == "no recent period start"
+        assert store.get_celebration_delay() == 17
+
+    def test_longest_delay_accepted(self, tapped, store):
+        self.now = 1000.0 + 180
+        assert tapped.handle({"type": "puck_drop", "age_ms": 0})["celebration_delay_seconds"] == 180
+
+    def test_tap_before_the_period_started(self, tapped, store):
+        # TV ahead of the feed, or a tap that belongs to nothing.
+        store.update(celebration_delay_seconds=17)
+        self.now = 1010.0
+        assert tapped.handle({"type": "puck_drop", "age_ms": 20000})["message"] == "no recent period start"
+        assert store.get_celebration_delay() == 17
+
+    @pytest.mark.parametrize("age", [None, "1500", True, -1, 60001, [1], float("nan"), float("inf")])
+    def test_bad_age(self, tapped, store, age):
+        store.update(celebration_delay_seconds=17)
+        message = {"type": "puck_drop"} if age is None else {"type": "puck_drop", "age_ms": age}
+        assert tapped.handle(message) == {"status": "error", "message": "invalid age_ms"}
+        assert store.get_celebration_delay() == 17
+
+    def test_stick_without_a_game_clock(self, store, led):
+        h = CommandHandler(led_controller=led, config_store=store)
+        assert h.handle({"type": "puck_drop", "age_ms": 0})["message"] == "no recent period start"
+
+    def test_save_failure_is_reported(self, tapped, store, monkeypatch):
+        monkeypatch.setattr(store, "update", lambda **kw: False)
+        assert tapped.handle({"type": "puck_drop", "age_ms": 0})["status"] == "error"
+
+
 class TestCommandHandler:
     def test_ping(self, handler):
         assert handler.handle({"type": "ping"}) == {"status": "ok", "type": "pong"}

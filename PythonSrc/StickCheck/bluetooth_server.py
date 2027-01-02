@@ -2,7 +2,7 @@
 Bluetooth RFCOMM (SPP) server for the Android app.
 
 `BluetoothCommandServer` runs whenever the service is up, before WiFi is set
-up too. Through it the app reads the stick's state, sets team and delay,
+up too. Through it the app reads the stick's state, sets team and TV delay,
 fires a test celebration and sets or changes the WiFi network.
 
 There is no pairing: the adapter refuses it (see `_set_scan_mode`), and
@@ -28,6 +28,7 @@ receives and never sends the WiFi password back.
 """
 
 import json
+import math
 import logging
 import socket
 import re
@@ -38,7 +39,7 @@ import time
 from dataclasses import dataclass
 from typing import Callable, List, Optional, Tuple
 
-from .config_store import ConfigStore, normalize_team_abbr, clamp_delay
+from .config_store import ConfigStore, normalize_team_abbr, clamp_delay, MAX_CELEBRATION_DELAY
 
 # Bluetooth socket security levels (from Linux kernel bluetooth.h)
 _SOL_BLUETOOTH = 274
@@ -56,6 +57,7 @@ MAX_MESSAGE_BYTES = 4096        # A single JSON message may not exceed this
 RECV_CHUNK_BYTES = 1024
 TEST_GOAL_MIN_INTERVAL = 3.0    # Seconds between test celebrations
 MAX_MESSAGES_PER_CONNECTION = 200
+MAX_TAP_AGE_MS = 60_000         # A "puck dropped" tap older than this is not believed
 
 
 @dataclass
@@ -148,11 +150,15 @@ class CommandHandler:
 
     def __init__(self, led_controller=None, config_store: Optional[ConfigStore] = None,
                  on_config_received: Optional[Callable[[ReceivedConfig], None]] = None,
-                 device_name: Optional[str] = None):
+                 device_name: Optional[str] = None,
+                 game_clock=None, monotonic: Callable[[], float] = time.monotonic):
         self.led_controller = led_controller
         self.config_store = config_store or ConfigStore()
         self.on_config_received = on_config_received
         self.device_name = device_name
+        # Knows when the current period really started (game_clock.py)
+        self.game_clock = game_clock
+        self._monotonic = monotonic
         # True while a request is being handled (joining WiFi takes a while)
         self.busy = False
         # -inf, not 0: time.monotonic() may itself be only seconds old.
@@ -219,6 +225,7 @@ class CommandHandler:
             "get_config": self._handle_get_config,
             "test_goal": self._handle_test_goal,
             "config": self._handle_config,
+            "puck_drop": self._handle_puck_drop,
         }.get(msg_type)
 
         if handler is None:
@@ -254,6 +261,34 @@ class CommandHandler:
         if not self.led_controller.celebrate(team):
             return self._error("LED controller did not accept the command")
         return {"status": "ok"}
+
+    def _handle_puck_drop(self, message: dict) -> dict:
+        """
+        The user tapped "Puck dropped" when a period started on their TV.
+        The stick knows when that period really started, so the difference
+        is how far the TV is behind the game: the celebration delay.
+
+        `age_ms` is how long ago the tap was. Not a timestamp: the Pi has
+        no battery clock, so the phone's clock and ours need not agree.
+        """
+        age_ms = message.get("age_ms")
+        if (isinstance(age_ms, bool) or not isinstance(age_ms, (int, float))
+                or not math.isfinite(age_ms) or not 0 <= age_ms <= MAX_TAP_AGE_MS):
+            return self._error("invalid age_ms")
+
+        tapped_at = self._monotonic() - age_ms / 1000.0
+        started_at = self.game_clock.period_start() if self.game_clock is not None else None
+        delay = round(tapped_at - started_at) if started_at is not None else None
+        # Out of range means the tap does not belong to that period start
+        # (or the TV is ahead of the feed, which no delay can fix).
+        if delay is None or not 0 <= delay <= MAX_CELEBRATION_DELAY:
+            log.info(f"Puck drop tap matches no period start (would be {delay}s)")
+            return self._error("no recent period start")
+
+        if not self.config_store.update(celebration_delay_seconds=delay):
+            return self._error("failed to save configuration")
+        log.info(f"Puck drop tap: TV is {delay}s behind the game")
+        return {"status": "ok", "celebration_delay_seconds": delay}
 
     def _handle_config(self, message: dict) -> dict:
         # --- validate -----------------------------------------------------
@@ -579,9 +614,11 @@ class BluetoothCommandServer:
     def __init__(self, led_controller=None, config_store: Optional[ConfigStore] = None,
                  channel: int = 1, discoverable: bool = True,
                  on_config_changed: Optional[Callable[[], None]] = None,
-                 device_name: Optional[str] = None):
+                 device_name: Optional[str] = None,
+                 game_clock=None):
         self.led_controller = led_controller
         self.device_name = device_name
+        self.game_clock = game_clock
         self._handler: Optional[CommandHandler] = None
         self.config_store = config_store or ConfigStore()
         self.channel = channel
@@ -684,6 +721,7 @@ class BluetoothCommandServer:
             config_store=self.config_store,
             on_config_received=self._config_received,
             device_name=self.device_name,
+            game_clock=self.game_clock,
         )
         self._handler = handler
         while not stop.is_set():
