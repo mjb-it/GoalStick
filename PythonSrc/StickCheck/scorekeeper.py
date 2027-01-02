@@ -40,8 +40,10 @@ def fetch_uncached_play_by_play(game_id, http=None) -> dict:
                         timeout=FEED_TIMEOUT_SECONDS, follow_redirects=True)
     response.raise_for_status()
     payload = response.json()
-    if not isinstance(payload, dict):
-        raise ValueError("play-by-play answer is not an object")
+    # Anything else would read as "game not live" on every check, and
+    # the cached feed would never get its turn.
+    if not isinstance(payload, dict) or not isinstance(payload.get("gameState"), str):
+        raise ValueError("answer is not a play-by-play payload")
     return payload
 
 
@@ -143,20 +145,25 @@ class ScoreKeeper:
     def _fetch_play_by_play(self) -> Dict:
         """The current play-by-play, also shown to the game clock."""
         payload = None
+        fresh_error: Optional[Exception] = None
         if self._fresh_feed and self._fresh_failures < MAX_FRESH_FETCH_FAILURES:
             try:
                 payload = fetch_uncached_play_by_play(self.my_game.game_id, http=self._fresh_http())
                 self._fresh_failures = 0
             except Exception as e:
-                self._fresh_failures += 1
+                fresh_error = e
                 self._http = None  # a broken connection is not reused
-                if self._fresh_failures >= MAX_FRESH_FETCH_FAILURES:
-                    log.warning(f"Fresh feed failed {self._fresh_failures} times in a row ({e}) - "
-                                "using the cached feed for the rest of this game")
-                else:
-                    log.debug(f"Fresh feed failed ({e}) - using the cached feed for this check")
         if payload is None:
             payload = self._client.game_center.play_by_play(game_id=self.my_game.game_id)
+            if fresh_error is not None:
+                # Counted only now that the cached feed has answered: when
+                # both fail it is the network, not the fresh feed.
+                self._fresh_failures += 1
+                if self._fresh_failures >= MAX_FRESH_FETCH_FAILURES:
+                    log.warning(f"Fresh feed failed {self._fresh_failures} times in a row ({fresh_error}) - "
+                                "using the cached feed for the rest of this game")
+                else:
+                    log.debug(f"Fresh feed failed ({fresh_error}) - using the cached feed for this check")
         if self.game_clock is not None:
             try:
                 self.game_clock.observe(payload, self._monotonic())

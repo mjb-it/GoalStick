@@ -218,7 +218,7 @@ class TestGoalTiming:
     def test_goal_that_could_not_be_placed(self, live):
         live.store.get_celebration_delay.return_value = 40
         live._monitor_live_game()
-        assert self.timers == [40 + 3 - 25]
+        assert self.timers == [40 + 3 - 10]
 
     def test_no_delay_fires_at_once(self, live):
         live.store.get_celebration_delay.return_value = 0
@@ -399,7 +399,7 @@ class TestMonitorLiveGame:
         monkeypatch.setattr(sched_mod.threading, "Timer", FakeTimer)
         live.scorekeeper.check_for_goal.side_effect = [(True, True), (False, False)]
         live._monitor_live_game()
-        assert timers[0][0] == 30 + 3 - 25  # goal not placed: the feed's usual lag is assumed
+        assert timers[0][0] == 30 + 3 - 10  # goal not placed: the feed's shortest lag is assumed
         assert timers[0][0] not in self.sleeps
         live.led_controller.celebrate.assert_not_called()  # the timer does it
 

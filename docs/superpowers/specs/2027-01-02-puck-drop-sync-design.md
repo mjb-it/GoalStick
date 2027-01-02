@@ -48,19 +48,22 @@ stray tap changes the delay.
   moment the clock would reach zero if it never stopped. Readings are kept
   per period and per unbroken run of the clock.
 - **Placing an event.** For an event with R seconds left: take the readings
-  from the same run of the clock (after the last faceoff before the event,
-  no stoppage seen in between) and use the earliest "zero". A stale copy of
+  from the same run of the clock (after the last faceoff before the event
+  and after the last stopped clock the stick saw before it) and use the
+  earliest "zero". A stale copy of
   the feed makes a reading late, never early, so the earliest is the best.
   Event time = zero - R.
 - **Goals.** The goal's `timeRemaining` comes from its play; if the play is
   not in the payload yet, from the stopped clock. Lights fire at goal time +
   TV delay + 3 s, or at once if that has passed.
 - **Goal that cannot be placed** (no reading in that run, shootout, an
-  estimate over 2 minutes old): assume the feed's usual lag, 25 s. Fire at
-  notice time + TV delay + 3 s - 25 s, or at once.
+  estimate over 75 s old): assume the feed's shortest lag, 10 s. Fire at
+  notice time + TV delay + 3 s - 10 s, or at once. (Changed in review from
+  the usual lag, 25 s: half of such goals would have fired early. These
+  goals now land 10-20 s late.)
 - **Feed.** Fetch without the CDN copy (my call: same number of requests,
-  readings about 3x better). If that fails 5 times in a row, use the normal
-  cached request for the rest of the game.
+  readings about 3x better). If that fails 5 times in a row while the normal
+  cached request works, use the cached request for the rest of the game.
 - **Checking sooner.** While waiting for the game, check every 2 s from the
   scheduled start until 30 minutes after it, using play-by-play, so the
   opening run of the clock is read. Failed checks back off as in a live game.

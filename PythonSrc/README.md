@@ -327,16 +327,17 @@ Safeguards:
   readings from the feed and works out when the goal was really scored; the
   lights fire at that moment plus the TV delay, plus 3s (early would spoil
   the goal, late does not). A goal that cannot be placed on the clock
-  (no reading in that run of the clock, a shootout) is assumed to be 25s
-  old. With a TV delay of 0 the lights fire at once.
+  (no reading in that run of the clock, a shootout) is assumed to be only
+  10s old, the least the feed ever takes, so those lights come 10-20s late
+  and never early. With a TV delay of 0 the lights fire at once.
 - **TV delay** (`celebration_delay_seconds`, 0-180) is how far the TV is
   behind the live game. Streams are usually 30-60s behind. A TV less than
   about 30s behind sees the goal before the feed posts it; the lights are
   then late and no setting can help.
 - **Fresh feed**: during a game the play-by-play is fetched with a unique
   query string, which the CDN passes through, so clock readings are about
-  2s old, not up to 20s. After 5 failures in a row the normal cached
-  request is used for the rest of the game.
+  2s old, not up to 20s. After 5 failures in a row, while the cached request
+  still works, the cached request is used for the rest of the game.
 - **Around puck drop** (scheduled start to 30 minutes after) the stick
   checks every 2s, not every 30s, so it sees the clock running in the
   opening seconds and can place the period start.

@@ -6,7 +6,7 @@ import pytest
 sys.modules['nhlpy'] = MagicMock()
 
 from StickCheck.game_clock import (
-    AIM_LATE_SECONDS, MAX_EVENT_AGE_SECONDS, TYPICAL_FEED_LAG_SECONDS,
+    AIM_LATE_SECONDS, MAX_EVENT_AGE_SECONDS, MIN_FEED_LAG_SECONDS,
     GameClock, celebration_wait,
 )
 
@@ -96,6 +96,30 @@ class TestGoalTime:
         scored = pbp(1160, False, OPENING + [goal(1160, 1, 0)], home=1)
         assert clock.goal_time(scored, "homeTeam", now=230.0) == 205.0
 
+    def test_a_reading_just_before_a_whistle_is_not_taken_for_the_next_run(self, clock):
+        # Seen in a real game: the clock read 0:34 running, then stopped at
+        # 0:34, but the stoppage and faceoff plays say 0:35. By the plays
+        # alone the 0:34 reading belongs to the run after the faceoff. Our
+        # goal at 0:26 came before the new run gave a reading of its own.
+        plays = OPENING + [play("stoppage", 35, period=3), faceoff(35, period=3)]
+        clock.observe(pbp(34, True, plays[:2], period=3), now=88.0)
+        clock.observe(pbp(34, False, plays, period=3), now=104.0)     # 40 s break
+        scored = pbp(26, False, plays + [goal(26, 1, 0, period=3)], period=3, home=1)
+        assert clock.goal_time(scored, "homeTeam", now=160.0) is None
+
+    def test_a_stop_was_seen_but_neither_the_faceoff_nor_the_goal_play_has_arrived(self, clock):
+        clock.observe(pbp(1195, True, OPENING), now=100.0)
+        clock.observe(pbp(1170, False, OPENING), now=130.0)           # whistle
+        scored = pbp(1160, False, OPENING, home=1)                    # play resumed unseen, goal
+        assert clock.goal_time(scored, "homeTeam", now=180.0) is None
+
+    def test_the_goals_own_stopped_clock_does_not_cut_it_off(self, clock):
+        # The clock stops at the goal, and may read a second off its play.
+        clock.observe(pbp(1195, True, OPENING), now=100.0)
+        clock.observe(pbp(1187, False, OPENING, home=1), now=125.0)
+        scored = pbp(1187, False, OPENING + [goal(1186, 1, 0)], home=1)
+        assert clock.goal_time(scored, "homeTeam", now=131.0) == 109.0
+
     def test_the_faceoff_after_the_goal_does_not_cut_it_off(self, clock):
         # The faceoff that follows a goal has the goal's own time.
         clock.observe(pbp(1195, True, OPENING), now=100.0)
@@ -142,6 +166,12 @@ class TestGoalTime:
                      period=5, ptype="SO", home=1)
         assert clock.goal_time(scored, "homeTeam", now=131.0) is None
 
+    def test_how_old_an_estimate_may_be(self):
+        # Long enough for the slowest feed the recordings showed (45 s) and
+        # a few failed checks; short enough to catch a goal placed on the
+        # wrong run of the clock.
+        assert MAX_EVENT_AGE_SECONDS == 75
+
     def test_an_estimate_too_old_to_believe(self, clock):
         clock.observe(pbp(1195, True, OPENING), now=100.0)
         scored = pbp(1186, False, OPENING + [goal(1186, 1, 0)], home=1)
@@ -184,6 +214,15 @@ class TestPeriodStart:
         clock.observe(pbp(1160, True, plays), now=500.0)
         assert clock.period_start() is None
 
+    def test_not_from_the_run_after_a_whistle_the_plays_do_not_show_yet(self, clock):
+        # Whistle 8 s in, before the stick got a reading. The clock is
+        # running again but the second faceoff is not in the plays: taking
+        # this for the opening run would put the puck drop 40 s late, and a
+        # tap would then save a delay 40 s too small.
+        clock.observe(pbp(1192, False, OPENING), now=110.0)
+        clock.observe(pbp(1190, True, OPENING), now=150.0)
+        assert clock.period_start() is None
+
     def test_readings_after_a_stoppage_do_not_move_it(self, clock):
         clock.observe(pbp(1195, True, OPENING), now=105.0)
         plays = OPENING + [play("stoppage", 1170), faceoff(1170)]
@@ -221,8 +260,11 @@ class TestCelebrationWait:
         assert celebration_wait(now=130.0, goal_at=109.0, tv_delay=10) == 0
 
     def test_goal_that_could_not_be_placed(self):
-        assert celebration_wait(now=130.0, goal_at=None, tv_delay=40) == 40 + AIM_LATE_SECONDS - TYPICAL_FEED_LAG_SECONDS
-        assert celebration_wait(now=130.0, goal_at=None, tv_delay=15) == 0
+        # Nothing says how old it is, so assume the least the feed ever
+        # takes: that can only make the lights late.
+        assert MIN_FEED_LAG_SECONDS == 10
+        assert celebration_wait(now=130.0, goal_at=None, tv_delay=40) == 40 + AIM_LATE_SECONDS - 10
+        assert celebration_wait(now=130.0, goal_at=None, tv_delay=5) == 0
 
     def test_no_delay_fires_at_once(self):
         assert celebration_wait(now=130.0, goal_at=129.0, tv_delay=0) == 0

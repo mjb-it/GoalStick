@@ -29,11 +29,14 @@ LIVE_STATES = ("LIVE", "CRIT")
 # Aim the lights this long after the goal shows on the TV. The estimate is
 # off by a few seconds either way; early spoils the goal, late does not.
 AIM_LATE_SECONDS = 3.0
-# How long the feed usually takes to show a goal. Used for a goal that
-# cannot be placed on the clock.
-TYPICAL_FEED_LAG_SECONDS = 25.0
+# The least the feed takes to show a goal. A goal that cannot be placed on
+# the clock is assumed to be this old and no older: it usually is older
+# (20-30 s), which makes the lights late, never early.
+MIN_FEED_LAG_SECONDS = 10.0
 # An estimate that puts an event further back than this is not believed.
-MAX_EVENT_AGE_SECONDS = 120.0
+# The slowest feed recorded took 45 s; a goal placed on the wrong run of
+# the clock is usually further out than this.
+MAX_EVENT_AGE_SECONDS = 75.0
 
 _MAX_READINGS = 256
 
@@ -87,6 +90,11 @@ class GameClock:
             # faceoff, and at the start of the period
             self._faceoffs: Dict[int, List[int]] = {}
             self._full: Dict[int, int] = {}
+            # Per period: seconds left each time the stick saw the clock
+            # stopped. The plays cannot be relied on alone to separate runs:
+            # a faceoff play can arrive after the clock is running again,
+            # and whistle plays can sit a second above the clock.
+            self._stops: Dict[int, List[int]] = {}
 
     # -- feeding ----------------------------------------------------------
 
@@ -100,6 +108,7 @@ class GameClock:
             if reading is None:
                 # Clock stopped, intermission, not started: the run is over.
                 self._run_open = False
+                self._note_stop(pbp)
                 return
             period, remaining = reading
             last = self._readings[-1] if self._readings else None
@@ -125,6 +134,20 @@ class GameClock:
         if period is None or not isinstance(remaining, int) or isinstance(remaining, bool):
             return None
         return period, remaining
+
+    def _note_stop(self, pbp: dict) -> None:
+        """Remember where the clock stood, if this payload shows it stopped during play."""
+        clock = pbp.get("clock")
+        if (pbp.get("gameState") not in LIVE_STATES or not isinstance(clock, dict)
+                or clock.get("inIntermission") or clock.get("running") is not False):
+            return
+        period = _period_of(pbp)
+        remaining = clock.get("secondsRemaining")
+        if period is None or not isinstance(remaining, int) or isinstance(remaining, bool):
+            return
+        stops = self._stops.setdefault(period, [])
+        if remaining not in stops:
+            stops.append(remaining)
 
     def _note_plays(self, pbp: dict) -> None:
         plays = _plays(pbp)
@@ -159,8 +182,15 @@ class GameClock:
         if not earlier:
             return None
         run_began = min(earlier)
+        # Nor may a reading be from before a stop the stick saw. A reading
+        # taken in the very second of a stop is given up too: it cannot be
+        # told which side of the stop it was on. (The event's own stop, which
+        # can read a second off its play, is not a stop before it.)
+        stops = [s for s in self._stops.get(period, []) if s > remaining + 1]
+        last_stop = min(stops) if stops else run_began + 1
         readings = [r for r in self._readings
-                    if r.period == period and remaining <= r.remaining <= run_began]
+                    if r.period == period and remaining <= r.remaining <= run_began
+                    and r.remaining < last_stop]
         if not readings:
             return None
         # A stoppage the plays do not show yet still split the readings
@@ -234,7 +264,10 @@ class GameClock:
                     continue
                 # Only readings from the opening run: after the opening
                 # faceoff and before the next one.
+                # A faceoff play can arrive after the clock is running
+                # again, so a stop the stick saw ends the opening run as well.
                 later = [f for f in faceoffs if f < full]
+                later += [s for s in self._stops.get(period, []) if s < full]
                 second = max(later) if later else -1
                 zeros = [r.zero for r in self._readings
                          if r.period == period and second < r.remaining <= full]
@@ -253,5 +286,5 @@ def celebration_wait(now: float, goal_at: Optional[float], tv_delay: float) -> f
     if tv_delay <= 0:
         return 0.0
     if goal_at is None:
-        return max(0.0, tv_delay + AIM_LATE_SECONDS - TYPICAL_FEED_LAG_SECONDS)
+        return max(0.0, tv_delay + AIM_LATE_SECONDS - MIN_FEED_LAG_SECONDS)
     return max(0.0, goal_at + tv_delay + AIM_LATE_SECONDS - now)

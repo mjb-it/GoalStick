@@ -322,6 +322,21 @@ class TestFreshFeed:
         assert len(self.fetched) == sk_mod.MAX_FRESH_FETCH_FAILURES == 5
         assert fresh._client.game_center.play_by_play.call_count == 8
 
+    def test_an_outage_does_not_use_up_the_fresh_attempts(self, fresh):
+        # WiFi down for a minute: the cached fetch fails as well, which says
+        # nothing about the fresh feed. It must still be tried afterwards.
+        self.fail = True
+        fresh._client.game_center.play_by_play.side_effect = RuntimeError("no network")
+        for _ in range(8):
+            fresh.check_for_goal()
+        assert fresh.consecutive_errors == 8
+        self.fail = False
+        fresh._client.game_center.play_by_play.side_effect = None
+        before = len(self.fetched)
+        assert fresh.check_for_goal() == (False, True)
+        assert len(self.fetched) == before + 1
+        assert fresh._client.game_center.play_by_play.call_count == 8
+
     def test_a_success_in_between_resets_the_count(self, fresh):
         for fail in [True] * 4 + [False] + [True] * 4 + [False]:
             self.fail = fail
@@ -340,6 +355,14 @@ class TestFetchUncached:
         assert url1 == url2 == "https://api-web.nhle.com/v1/gamecenter/2025020001/play-by-play"
         assert kw1["params"] != kw2["params"]
         http.get.return_value.raise_for_status.assert_called()
+
+    def test_an_answer_without_a_game_state_is_an_error(self):
+        # Otherwise it would read as "not live" on every check, the cached
+        # feed would never be tried, and goals would be missed.
+        http = MagicMock()
+        http.get.return_value.json.return_value = {"message": "blocked"}
+        with pytest.raises(ValueError):
+            sk_mod.fetch_uncached_play_by_play(1, http=http)
 
     def test_an_answer_that_is_not_a_payload_is_an_error(self):
         http = MagicMock()
