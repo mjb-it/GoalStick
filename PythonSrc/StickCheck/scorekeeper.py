@@ -4,6 +4,7 @@ from datetime import datetime
 from dateutil.parser import parse
 from zoneinfo import ZoneInfo
 import logging
+import time
 log = logging.getLogger(__name__)
 
 # All game times displayed in Eastern Time
@@ -15,6 +16,33 @@ LIVE_STATES = ("LIVE", "CRIT")
 FINAL_STATES = ("OVER", "FINAL", "OFF")
 # NHL API gameScheduleState values that mean the game will not be played today
 ABANDONED_SCHEDULE_STATES = ("PPD", "SUSP", "CNCL")
+
+PLAY_BY_PLAY_URL = "https://api-web.nhle.com/v1/gamecenter/{game_id}/play-by-play"
+FEED_TIMEOUT_SECONDS = 10.0
+# After this many failed fresh fetches in a row, the normal (cached) feed
+# is used for the rest of the game.
+MAX_FRESH_FETCH_FAILURES = 5
+
+
+def fetch_uncached_play_by_play(game_id, http=None) -> dict:
+    """
+    Play-by-play straight from the NHL, not from its CDN.
+
+    The CDN keeps each copy of the feed for up to 20 s, which makes every
+    clock reading up to 20 s stale. An address it has not seen before is
+    passed through, so each request carries a new query string.
+    """
+    if http is None:
+        import httpx
+        http = httpx
+    response = http.get(PLAY_BY_PLAY_URL.format(game_id=game_id),
+                        params={"_": str(time.time_ns())},
+                        timeout=FEED_TIMEOUT_SECONDS, follow_redirects=True)
+    response.raise_for_status()
+    payload = response.json()
+    if not isinstance(payload, dict):
+        raise ValueError("play-by-play answer is not an object")
+    return payload
 
 
 class NoGamesToday(ValueError):
@@ -70,10 +98,23 @@ class GameSchedule:
                 break
 
 class ScoreKeeper:
-    def __init__(self, my_game: Game):
+    def __init__(self, my_game: Game, game_clock=None, fresh_feed: bool = False,
+                 monotonic=time.monotonic):
         self.my_game = my_game
         self._client = NHLClient()
         self.last_score: int = 0
+        # Places goals and period starts on the game clock (game_clock.py).
+        # Optional: without it goals are still found, just not timed.
+        self.game_clock = game_clock
+        if game_clock is not None:
+            game_clock.reset()
+        # When the goal check_for_goal() last reported was really scored
+        # (a monotonic time), or None if that could not be worked out.
+        self.last_goal_time: Optional[float] = None
+        self._monotonic = monotonic
+        self._fresh_feed = fresh_feed
+        self._fresh_failures = 0
+        self._http = None
         # Joining a game already under way, the first successful poll only
         # records the score. Otherwise a service (re)start in the middle of a
         # game would see e.g. 3 > 0 and celebrate a goal that was scored an
@@ -92,14 +133,58 @@ class ScoreKeeper:
         """Failed score checks in a row; the scheduler backs off on this."""
         return self._consecutive_errors
 
+    def _fresh_http(self):
+        """One connection kept open across fetches; a TLS handshake every 2 s is heavy on a Pi Zero."""
+        if self._http is None:
+            import httpx
+            self._http = httpx.Client()
+        return self._http
+
+    def _fetch_play_by_play(self) -> Dict:
+        """The current play-by-play, also shown to the game clock."""
+        payload = None
+        if self._fresh_feed and self._fresh_failures < MAX_FRESH_FETCH_FAILURES:
+            try:
+                payload = fetch_uncached_play_by_play(self.my_game.game_id, http=self._fresh_http())
+                self._fresh_failures = 0
+            except Exception as e:
+                self._fresh_failures += 1
+                self._http = None  # a broken connection is not reused
+                if self._fresh_failures >= MAX_FRESH_FETCH_FAILURES:
+                    log.warning(f"Fresh feed failed {self._fresh_failures} times in a row ({e}) - "
+                                "using the cached feed for the rest of this game")
+                else:
+                    log.debug(f"Fresh feed failed ({e}) - using the cached feed for this check")
+        if payload is None:
+            payload = self._client.game_center.play_by_play(game_id=self.my_game.game_id)
+        if self.game_clock is not None:
+            try:
+                self.game_clock.observe(payload, self._monotonic())
+            except Exception:
+                log.exception("Game clock could not take in the feed")
+        return payload
+
+    def _goal_time(self, play_by_play: Dict) -> Optional[float]:
+        if self.game_clock is None:
+            return None
+        try:
+            return self.game_clock.goal_time(play_by_play, self.my_game.my_team_location,
+                                             self._monotonic())
+        except Exception:
+            log.exception("Game clock could not place the goal")
+            return None
+
     def is_in_play(self) -> bool:
         """Check if game is still in play. Uses cached state if game has ended."""
         if self._game_ended:
             return False
         try:
-            boxscore = self._client.game_center.boxscore(game_id=self.my_game.game_id)
-            state = boxscore.get("gameState")
-            schedule_state = boxscore.get("gameScheduleState")
+            # Play-by-play, not the boxscore: it carries the same state, and
+            # the game clock needs to see the opening seconds of the period.
+            play_by_play = self._fetch_play_by_play()
+            state = play_by_play.get("gameState")
+            schedule_state = play_by_play.get("gameScheduleState")
+            self._consecutive_errors = 0
             if _is_terminal(state, schedule_state):
                 log.info(f"Game is over (state={state}, schedule={schedule_state})")
                 self._game_ended = True
@@ -111,7 +196,8 @@ class ScoreKeeper:
                 self.last_score = 0
             return state in LIVE_STATES
         except Exception as e:
-            log.error(f"Error checking game state: {e}")
+            self._consecutive_errors += 1
+            log.error(f"Error checking game state ({self._consecutive_errors} in a row): {e}")
             return False
 
     def check_for_goal(self) -> tuple[bool, bool]:
@@ -119,12 +205,13 @@ class ScoreKeeper:
         Check if we scored and if game is still in play.
         Returns (scored: bool, game_in_play: bool)
         Uses single API call to play-by-play which contains both score and game state.
+        After a goal, last_goal_time says when it was really scored.
         """
         if self._game_ended:
             return False, False
 
         try:
-            play_by_play = self._client.game_center.play_by_play(game_id=self.my_game.game_id)
+            play_by_play = self._fetch_play_by_play()
 
             # Check game state
             state = play_by_play.get("gameState")
@@ -158,6 +245,7 @@ class ScoreKeeper:
 
             if current_score > self.last_score:
                 self.last_score = current_score
+                self.last_goal_time = self._goal_time(play_by_play)
                 return True, True
             elif current_score < self.last_score:
                 # Score correction (rare but possible)

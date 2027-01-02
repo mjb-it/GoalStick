@@ -5,6 +5,7 @@ import pytest
 
 sys.modules['nhlpy'] = MagicMock()
 
+import StickCheck.scorekeeper as sk_mod
 from StickCheck.scorekeeper import Game, GameSchedule, NoGamesToday, ScoreKeeper
 
 
@@ -119,14 +120,15 @@ class TestScoreKeeper:
     def test_goal_in_the_opening_seconds_counts_when_watched_from_before_puck_drop(self, keeper):
         # We saw the game not yet started, so 0-0 is known: a goal scored
         # before the first score poll is a real one.
-        keeper._client.game_center.boxscore.return_value = {"gameState": "PRE"}
+        keeper._client.game_center.play_by_play.return_value = {"gameState": "PRE"}
         assert keeper.is_in_play() is False
         keeper._client.game_center.play_by_play.return_value = pbp(score=1)
         assert keeper.check_for_goal() == (True, True)
 
     def test_failed_pregame_check_does_not_prove_the_score_was_zero(self, keeper):
-        keeper._client.game_center.boxscore.side_effect = RuntimeError("503")
+        keeper._client.game_center.play_by_play.side_effect = RuntimeError("503")
         assert keeper.is_in_play() is False
+        keeper._client.game_center.play_by_play.side_effect = None
         keeper._client.game_center.play_by_play.return_value = pbp(score=2)
         assert keeper.check_for_goal() == (False, True)
         assert keeper.last_score == 2
@@ -171,17 +173,17 @@ class TestScoreKeeper:
         assert keeper.has_ended
 
     def test_is_in_play_marks_postponed_as_ended(self, keeper):
-        keeper._client.game_center.boxscore.return_value = {"gameState": "FUT", "gameScheduleState": "PPD"}
+        keeper._client.game_center.play_by_play.return_value = {"gameState": "FUT", "gameScheduleState": "PPD"}
         assert keeper.is_in_play() is False
         assert keeper.has_ended
 
     def test_is_in_play_not_started_not_ended(self, keeper):
-        keeper._client.game_center.boxscore.return_value = {"gameState": "PRE", "gameScheduleState": "OK"}
+        keeper._client.game_center.play_by_play.return_value = {"gameState": "PRE", "gameScheduleState": "OK"}
         assert keeper.is_in_play() is False
         assert not keeper.has_ended
 
     def test_is_in_play_live(self, keeper):
-        keeper._client.game_center.boxscore.return_value = {"gameState": "LIVE"}
+        keeper._client.game_center.play_by_play.return_value = {"gameState": "LIVE"}
         assert keeper.is_in_play() is True
 
     def test_api_error_assumes_still_in_play(self, keeper):
@@ -194,3 +196,153 @@ class TestScoreKeeper:
         keeper._client.game_center.play_by_play.return_value = pbp(score=1)
         assert keeper.check_for_goal() == (False, True)
         assert keeper.last_score == 1
+
+
+class TestGameClockFeed:
+    """Every payload goes to the game clock, which says when each goal was really scored."""
+
+    @pytest.fixture
+    def timed(self):
+        game = make_game(state="LIVE")
+        game.my_team_location = "homeTeam"
+        clock = MagicMock()
+        self.now = 500.0
+        sk = ScoreKeeper(game, game_clock=clock, monotonic=lambda: self.now)
+        sk._client = MagicMock()
+        return sk
+
+    def test_a_new_game_starts_with_a_clean_clock(self, timed):
+        timed.game_clock.reset.assert_called_once_with()
+
+    def test_every_payload_is_observed(self, timed):
+        first, second = pbp(state="PRE"), pbp(score=0)
+        timed._client.game_center.play_by_play.return_value = first
+        timed.is_in_play()
+        self.now = 502.0
+        timed._client.game_center.play_by_play.return_value = second
+        timed.check_for_goal()
+        calls = timed.game_clock.observe.call_args_list
+        assert [(c.args[0], c.args[1]) for c in calls] == [(first, 500.0), (second, 502.0)]
+
+    def test_goal_time_comes_from_the_clock(self, timed):
+        timed._client.game_center.play_by_play.return_value = pbp(score=0)
+        timed.check_for_goal()
+        assert timed.last_goal_time is None
+        scored = pbp(score=1)
+        timed._client.game_center.play_by_play.return_value = scored
+        timed.game_clock.goal_time.return_value = 471.0
+        self.now = 504.0
+        assert timed.check_for_goal() == (True, True)
+        timed.game_clock.goal_time.assert_called_once_with(scored, "homeTeam", 504.0)
+        assert timed.last_goal_time == 471.0
+
+    def test_goal_that_cannot_be_placed(self, timed):
+        timed._client.game_center.play_by_play.return_value = pbp(score=0)
+        timed.check_for_goal()
+        timed._client.game_center.play_by_play.return_value = pbp(score=1)
+        timed.game_clock.goal_time.return_value = None
+        assert timed.check_for_goal() == (True, True)
+        assert timed.last_goal_time is None
+
+    def test_a_failing_clock_never_loses_a_goal(self, timed):
+        timed.game_clock.observe.side_effect = RuntimeError("bug")
+        timed.game_clock.goal_time.side_effect = RuntimeError("bug")
+        timed._client.game_center.play_by_play.return_value = pbp(score=0)
+        timed.check_for_goal()
+        timed._client.game_center.play_by_play.return_value = pbp(score=1)
+        assert timed.check_for_goal() == (True, True)
+        assert timed.last_goal_time is None
+
+    def test_works_without_a_clock(self, keeper):
+        keeper._client.game_center.play_by_play.return_value = pbp(score=0)
+        keeper.check_for_goal()
+        keeper._client.game_center.play_by_play.return_value = pbp(score=1)
+        assert keeper.check_for_goal() == (True, True)
+        assert keeper.last_goal_time is None
+
+
+class TestPregameErrors:
+    def test_failed_pregame_checks_are_counted_for_the_backoff(self, keeper):
+        keeper._client.game_center.play_by_play.side_effect = RuntimeError("503")
+        keeper.is_in_play()
+        keeper.is_in_play()
+        assert keeper.consecutive_errors == 2
+        keeper._client.game_center.play_by_play.side_effect = None
+        keeper._client.game_center.play_by_play.return_value = pbp(state="PRE")
+        keeper.is_in_play()
+        assert keeper.consecutive_errors == 0
+
+
+class TestFreshFeed:
+    """The CDN holds each copy of the feed for up to 20 s; a fresh fetch skips it."""
+
+    @pytest.fixture
+    def fresh(self, monkeypatch):
+        game = make_game(state="LIVE")
+        game.my_team_location = "homeTeam"
+        sk = ScoreKeeper(game, fresh_feed=True)
+        sk._client = MagicMock()
+        sk._client.game_center.play_by_play.return_value = pbp(score=0)
+        self.fetched = []
+        self.fail = False
+
+        def fetch(game_id, http=None):
+            self.fetched.append(game_id)
+            if self.fail:
+                raise RuntimeError("403")
+            return pbp(score=0)
+
+        monkeypatch.setattr(sk_mod, "fetch_uncached_play_by_play", fetch)
+        return sk
+
+    def test_fresh_fetch_is_used(self, fresh):
+        assert fresh.check_for_goal() == (False, True)
+        assert self.fetched == [2025020001]
+        fresh._client.game_center.play_by_play.assert_not_called()
+
+    def test_not_used_unless_asked_for(self, keeper, monkeypatch):
+        monkeypatch.setattr(sk_mod, "fetch_uncached_play_by_play", MagicMock(side_effect=AssertionError))
+        keeper._client.game_center.play_by_play.return_value = pbp(score=0)
+        assert keeper.check_for_goal() == (False, True)
+
+    def test_a_failed_fresh_fetch_falls_back_for_that_check(self, fresh):
+        self.fail = True
+        assert fresh.check_for_goal() == (False, True)
+        assert fresh.consecutive_errors == 0
+        fresh._client.game_center.play_by_play.assert_called_once()
+        self.fail = False
+        fresh.check_for_goal()
+        assert len(self.fetched) == 2
+        fresh._client.game_center.play_by_play.assert_called_once()
+
+    def test_gives_up_on_fresh_fetches_after_five_failures_in_a_row(self, fresh):
+        self.fail = True
+        for _ in range(8):
+            fresh.check_for_goal()
+        assert len(self.fetched) == sk_mod.MAX_FRESH_FETCH_FAILURES == 5
+        assert fresh._client.game_center.play_by_play.call_count == 8
+
+    def test_a_success_in_between_resets_the_count(self, fresh):
+        for fail in [True] * 4 + [False] + [True] * 4 + [False]:
+            self.fail = fail
+            fresh.check_for_goal()
+        assert len(self.fetched) == 10
+
+
+class TestFetchUncached:
+    def test_asks_with_a_different_address_every_time(self):
+        http = MagicMock()
+        http.get.return_value.json.return_value = {"gameState": "LIVE"}
+        assert sk_mod.fetch_uncached_play_by_play(2025020001, http=http) == {"gameState": "LIVE"}
+        sk_mod.fetch_uncached_play_by_play(2025020001, http=http)
+        (url1,), kw1 = http.get.call_args_list[0]
+        (url2,), kw2 = http.get.call_args_list[1]
+        assert url1 == url2 == "https://api-web.nhle.com/v1/gamecenter/2025020001/play-by-play"
+        assert kw1["params"] != kw2["params"]
+        http.get.return_value.raise_for_status.assert_called()
+
+    def test_an_answer_that_is_not_a_payload_is_an_error(self):
+        http = MagicMock()
+        http.get.return_value.json.return_value = ["nope"]
+        with pytest.raises(ValueError):
+            sk_mod.fetch_uncached_play_by_play(1, http=http)
